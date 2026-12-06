@@ -1,0 +1,102 @@
+---
+name: superpowers-hybrid
+description: >-
+  Explicit opt-in multi-harness delegation layer complementing Superpowers across
+  Codex and Antigravity with human approval gates. Use ONLY when the user
+  explicitly invokes superpowers-hybrid or requests hybrid Codex/Antigravity
+  delegation. Do not trigger automatically for ordinary tasks or standard
+  Superpowers sessions.
+---
+
+# Superpowers Hybrid (V1)
+
+Minimal complementary layer over an untouched Superpowers installation. Superpowers
+continues to own brainstorming, planning, git worktrees, TDD, briefs, review
+packages, verification, and the canonical progress ledger. This skill adds only:
+
+1. Bidirectional routing between **Codex** and **Antigravity (`agy`)**.
+2. Explicit human gates before implementation, after review, and on errors.
+3. Clean cross-harness execution via the shared `delegate-cli` adapter.
+
+## 1. Activation, Precedence, and Config
+
+Read optional preferences in order (higher overrides lower; missing files are normal):
+
+1. **Session prompt** (highest precedence, including `superpowers-hybrid off` or `on`)
+2. **Project config (optional):** `<repo-root>/.superpowers-hybrid.json`
+3. **Global config (optional):** `${XDG_CONFIG_HOME:-$HOME/.config}/superpowers-hybrid/config.json`
+
+If `superpowers-hybrid off` is requested in session, or config sets `"enabled": false`
+without an explicit session override, **stop using this skill immediately** and let
+Superpowers operate in its standard mode without interference.
+
+Never modify Superpowers files. Invoke Superpowers scripts (`sdd-workspace`,
+`task-brief`, `review-package`) through the active Superpowers skill's own paths.
+
+## 2. Nominal Overrides Over Superpowers Loops
+
+Because user/session instructions take precedence under `using-superpowers`, while
+this skill is active you **MUST override**:
+
+- `subagent-driven-development` `Continuous execution`, `Rulings, not stalls`,
+  `references/fix-loop.md`, `references/handling-reports.md` (auto-escalation),
+  and `references/final-review.md` (automatic fix wave).
+- `executing-plans` `Continuous execution` and automatic final-review fix passes.
+- Automatic `Model Selection` whenever the user supplies or approves an explicit
+  routing table.
+
+**Hard prohibitions (never violate):**
+- Never run automatic retries, fallback routing, automatic fix-loops, or automatic
+  model escalations.
+- Never allow delegated workers to spawn subagents or call `delegate-cli`, `codex`,
+  or `agy` unless the user explicitly authorizes nested delegation.
+
+## 3. Routing, Review Frequency, and Human Gates
+
+Read [routing-and-gates.md](references/routing-and-gates.md) before Gate 1 and
+follow its rules for:
+
+- Dynamic model discovery (never hardcode model IDs).
+- Presenting the routing table `(phase/task -> harness, model, effort)` and
+  session review frequency (`per-task`, `per-group`, or `final-only`).
+- **Gate 1:** Wait for explicit human approval of the plan, routing table, and
+  review frequency before any implementation starts.
+- **Gate 2:** After every independent review, stop before editing any code,
+  present numbered findings (`F1`, `F2`, ...), and wait for human selection of
+  which items to fix and with which `(harness, model, effort)`.
+- **Gate 3:** On any worker failure, `BLOCKED`, `NEEDS_CONTEXT`, timeout, or
+  `permission_blocked`, stop immediately with exact diagnostics and wait for
+  human instruction.
+
+## 4. Hybrid Dispatch Rules
+
+Before every dispatch, print one visible routing line naming the scope, target
+harness, model, effort, access mode, and transport (`native` or `delegate-cli`).
+
+- **Same harness as controller:**
+  - In **Codex**: use native `spawn_agent` with `fork_turns: "none"`, explicit
+    `model`, and explicit `reasoning_effort`.
+  - In **Antigravity**: use native `swarm` (`action: "add"`) when exact model
+    selection is needed, or `invoke_subagent` only when a generic tier suffices;
+    use `delegate-cli --harness agy` when strict policy-layer `read-only`
+    isolation is needed.
+- **Other harness (cross-harness):**
+  - Read [cli-contract.md](references/cli-contract.md) and invoke `delegate-cli`
+    from `PATH` (independent execution, no `--resume`).
+  - Keep raw logs in `<workspace>/logs/` and read only the compact JSON envelope
+    plus the clean output or task report file.
+- **Mandatory prompt clause for every worker (native or external):**
+  Include an explicit instruction prohibiting subagent spawning and prohibiting
+  invoking `delegate-cli`, `codex`, or `agy`. Note that `SUPERPOWERS_HYBRID_DEPTH`
+  in `delegate-cli` is an accidental-delegation guard, not a security boundary.
+
+## 5. Ledger Compatibility and Resumption
+
+- Keep `<workspace>/progress.md` in **100% canonical Superpowers format**
+  (Line 1 `# SDD ledger — plan: <plan-path>`, completed tasks as
+  `Task <N>: complete (...)`, and **never** write `fix round` lines).
+- Store hybrid-only session state (approved routing table, `review_frequency`,
+  pending Gate 2 review findings) in `<workspace>/hybrid-session.md` inside the
+  same Superpowers workspace directory (`.superpowers/sdd/<slug>/`).
+- On resumption, read `<workspace>/progress.md` first for completed tasks, then
+  `<workspace>/hybrid-session.md` (if present) for routing and pending triage.

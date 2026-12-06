@@ -1,0 +1,78 @@
+# `delegate-cli` Contract Reference
+
+`delegate-cli` is a stateless CLI invocation adapter on `PATH`. It performs no
+routing, no Git operations, no ledger reads/writes, no scheduling, and no retries.
+
+## Invocation Template
+
+Write the filled Superpowers prompt (implementer, reviewer, or phase brief +
+explicit no-subagent/no-recursion clause) to a file under `<workspace>/prompts/`,
+then invoke:
+
+```bash
+delegate-cli \
+  --harness <codex|agy> \
+  --model <model-id> \
+  --effort <low|medium|high|xhigh|max> \
+  --access <read-only|workspace-write> \
+  --cwd <worktree-path> \
+  --prompt-file <workspace>/prompts/<step>.md \
+  --output-file <workspace>/outputs/<step>.md \
+  --log-file <workspace>/logs/<step>.log \
+  --timeout 600
+```
+
+Notes:
+- `--effort` is optional; omit if not specified for the selected model.
+- `--add-dir <path>` is repeatable when `workspace-write` needs an extra writable
+  directory.
+- No `--resume` flag exists in V1: every external call is independent and relies
+  on Superpowers artifacts on disk (`task-N-brief.md`, `task-N-report.md`,
+  `review-*.diff`).
+- `SUPERPOWERS_HYBRID_DEPTH` prevents accidental recursive calls (not a security
+  boundary); never pass `--allow-nested` unless the human explicitly authorized it.
+
+## JSON Output Envelope (`stdout`)
+
+`delegate-cli` prints a single JSON object to `stdout` and writes all raw child
+`stdout`/`stderr` exclusively to `--log-file`:
+
+```json
+{
+  "ok": true,
+  "status": "completed",
+  "process_ok": true,
+  "agent_response_ok": true,
+  "harness": "agy",
+  "requested_model": "...",
+  "requested_effort": "...",
+  "observed_model": null,
+  "access": "read-only",
+  "cwd": "...",
+  "exit_code": 0,
+  "duration_seconds": 4.2,
+  "permission_warnings": [],
+  "output_file": "...",
+  "log_file": "...",
+  "error": null
+}
+```
+
+## Status Handling
+
+| `status` | Exit Code | Controller Action |
+| :--- | :---: | :--- |
+| `completed` (`ok: true`) | `0` | Read `--output-file` (and `task-N-report.md` + git diff for implementation) to independently verify task completion. |
+| `permission_blocked` | `6` | Stop at Gate 3. Report `permission_warnings` and `--log-file`; note that `agy -p` soft-denies tools with exit `0`. |
+| `invalid_output` | `7` | Stop at Gate 3. Do not treat `process_ok: true` as success; inspect `error` and `--log-file`. |
+| `timeout` | `5` | Stop at Gate 3. Child process group was terminated; do not auto-retry. |
+| `blocked_recursion` | `3` | Stop at Gate 3. Accidental nested delegation was intercepted. |
+| `missing_binary` / `invalid_args` / `failed` | `4` / `2` / `1` | Stop at Gate 3 and report exact `error` and `--log-file`. |
+
+## Sandbox and Isolation Caveat
+
+- `codex` uses OS-level sandboxing (`-s read-only` / `-s workspace-write`).
+- `agy` `read-only` uses ephemeral `--settings` denying `write_file(*)`,
+  `command(*)`, and `mcp(*)` alongside `--sandbox` and `--disable-slash-commands`
+  (never relying on `--mode plan`). Treat this as policy-layer enforcement to be
+  verified with disposable smoke tests, not as an OS read-only mount.
