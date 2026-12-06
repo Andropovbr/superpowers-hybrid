@@ -1,6 +1,12 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -144,6 +150,241 @@ class DelegateCliTask1Tests(unittest.TestCase):
         settings_idx = cmd.index("--settings")
         parsed_settings = json.loads(cmd[settings_idx + 1])
         self.assertEqual(parsed_settings, self.mod.build_agy_settings("read-only"))
+
+
+class DelegateCliTask2Tests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_delegate_cli()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.work_dir = self.root / "work"
+        self.work_dir.mkdir()
+        self.prompt_file = self.root / "prompt.md"
+        self.prompt_file.write_text("Execute the requested check.", encoding="utf-8")
+        self.output_file = self.root / "out" / "response.md"
+        self.log_file = self.root / "logs" / "worker.log"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_stub(self, name: str, body: str) -> Path:
+        stub = self.root / name
+        stub.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        return stub
+
+    def _base_argv(self, harness: str, timeout: str = "10") -> list[str]:
+        return [
+            "--harness", harness,
+            "--model", "stub-model",
+            "--effort", "medium",
+            "--access", "read-only",
+            "--cwd", str(self.work_dir),
+            "--prompt-file", str(self.prompt_file),
+            "--output-file", str(self.output_file),
+            "--log-file", str(self.log_file),
+            "--timeout", timeout,
+        ]
+
+    def test_agy_success_separates_raw_log_and_clean_output(self):
+        depth_record = self.root / "seen_depth.txt"
+        stub = self._make_stub(
+            "fake_agy",
+            f"""
+import json, os, sys
+from pathlib import Path
+Path({str(depth_record)!r}).write_text(os.environ.get("SUPERPOWERS_HYBRID_DEPTH", ""), encoding="utf-8")
+print("diagnostic line on stderr", file=sys.stderr)
+print(json.dumps({{
+    "conversation_id": "conv-1",
+    "status": "SUCCESS",
+    "response": "clean review verdict\\n",
+    "duration_seconds": 0.2,
+    "num_turns": 1
+}}))
+""",
+        )
+        env = {"PATH": os.environ.get("PATH", ""), "SUPERPOWERS_HYBRID_AGY_BIN": str(stub)}
+        code, result = self.mod.run_delegation(self._base_argv("agy"), env=env)
+        self.assertEqual(code, self.mod.EXIT_OK)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["process_ok"])
+        self.assertTrue(result["agent_response_ok"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(self.output_file.read_text(encoding="utf-8").strip(), "clean review verdict")
+        raw_log = self.log_file.read_text(encoding="utf-8")
+        self.assertIn("diagnostic line on stderr", raw_log)
+        self.assertIn('"conversation_id": "conv-1"', raw_log)
+        self.assertEqual(depth_record.read_text(encoding="utf-8"), "1")
+
+    def test_agy_soft_denial_with_exit_zero_reports_permission_blocked(self):
+        stub = self._make_stub(
+            "fake_agy_soft_deny",
+            """
+import json, sys
+print("Tool write_file requires approval and was soft-denied in headless mode.", file=sys.stderr)
+print(json.dumps({
+    "conversation_id": "conv-2",
+    "status": "SUCCESS",
+    "response": "I could not write the file."
+}))
+""",
+        )
+        env = {"PATH": os.environ.get("PATH", ""), "SUPERPOWERS_HYBRID_AGY_BIN": str(stub)}
+        code, result = self.mod.run_delegation(self._base_argv("agy"), env=env)
+        self.assertEqual(code, self.mod.EXIT_PERMISSION_BLOCKED)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["process_ok"])
+        self.assertFalse(result["agent_response_ok"])
+        self.assertEqual(result["status"], "permission_blocked")
+        self.assertTrue(len(result["permission_warnings"]) >= 1)
+
+    def test_codex_success_reads_output_file_and_logs_jsonl(self):
+        stub = self._make_stub(
+            "fake_codex",
+            """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = Path(args[args.index("-o") + 1])
+_ = sys.stdin.read()
+out_path.write_text("codex final answer\\n", encoding="utf-8")
+print(json.dumps({"type": "thread.started", "thread_id": "t-1"}))
+print(json.dumps({"type": "turn.completed"}))
+""",
+        )
+        env = {"PATH": os.environ.get("PATH", ""), "SUPERPOWERS_HYBRID_CODEX_BIN": str(stub)}
+        code, result = self.mod.run_delegation(self._base_argv("codex"), env=env)
+        self.assertEqual(code, self.mod.EXIT_OK)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["process_ok"])
+        self.assertTrue(result["agent_response_ok"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(self.output_file.read_text(encoding="utf-8").strip(), "codex final answer")
+        self.assertIn("thread.started", self.log_file.read_text(encoding="utf-8"))
+
+    def test_codex_exit_zero_with_empty_output_file_reports_invalid_output(self):
+        stub = self._make_stub(
+            "fake_codex_empty",
+            """
+import json, sys
+_ = sys.stdin.read()
+print(json.dumps({"type": "turn.completed"}))
+""",
+        )
+        env = {"PATH": os.environ.get("PATH", ""), "SUPERPOWERS_HYBRID_CODEX_BIN": str(stub)}
+        code, result = self.mod.run_delegation(self._base_argv("codex"), env=env)
+        self.assertEqual(code, self.mod.EXIT_INVALID_OUTPUT)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["process_ok"])
+        self.assertFalse(result["agent_response_ok"])
+        self.assertEqual(result["status"], "invalid_output")
+
+    def test_codex_exit_zero_with_jsonl_error_event_reports_invalid_output(self):
+        stub = self._make_stub(
+            "fake_codex_error_event",
+            """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = Path(args[args.index("-o") + 1])
+_ = sys.stdin.read()
+out_path.write_text("partial text", encoding="utf-8")
+print(json.dumps({"type": "error", "message": "model rejected"}))
+""",
+        )
+        env = {"PATH": os.environ.get("PATH", ""), "SUPERPOWERS_HYBRID_CODEX_BIN": str(stub)}
+        code, result = self.mod.run_delegation(self._base_argv("codex"), env=env)
+        self.assertEqual(code, self.mod.EXIT_INVALID_OUTPUT)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["agent_response_ok"])
+        self.assertEqual(result["status"], "invalid_output")
+        self.assertIn("model rejected", result["error"])
+
+    def test_timeout_missing_binary_and_recursion_block_return_contract_codes(self):
+        # Recursion block
+        code_rec, res_rec = self.mod.run_delegation(
+            self._base_argv("agy"),
+            env={"PATH": "", "SUPERPOWERS_HYBRID_DEPTH": "1"},
+        )
+        self.assertEqual(code_rec, self.mod.EXIT_RECURSION)
+        self.assertFalse(res_rec["ok"])
+        self.assertFalse(res_rec["process_ok"])
+        self.assertEqual(res_rec["status"], "blocked_recursion")
+
+        # Missing binary
+        code_miss, res_miss = self.mod.run_delegation(
+            self._base_argv("agy"),
+            env={"PATH": ""},
+        )
+        self.assertEqual(code_miss, self.mod.EXIT_MISSING_BINARY)
+        self.assertFalse(res_miss["ok"])
+        self.assertFalse(res_miss["process_ok"])
+        self.assertEqual(res_miss["status"], "missing_binary")
+
+        # Timeout
+        stub_slow = self._make_stub("fake_slow", "import time; time.sleep(10)")
+        code_to, res_to = self.mod.run_delegation(
+            self._base_argv("agy", timeout="0.2"),
+            env={"PATH": os.environ.get("PATH", ""), "SUPERPOWERS_HYBRID_AGY_BIN": str(stub_slow)},
+        )
+        self.assertEqual(code_to, self.mod.EXIT_TIMEOUT)
+        self.assertFalse(res_to["ok"])
+        self.assertFalse(res_to["process_ok"])
+        self.assertEqual(res_to["status"], "timeout")
+
+    def test_timeout_terminates_child_and_grandchild_processes(self):
+        pid_file = self.root / "grandchild.pid"
+        stub = self._make_stub(
+            "fake_grandchild",
+            f"""
+import subprocess, sys, time
+from pathlib import Path
+proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+Path({str(pid_file)!r}).write_text(str(proc.pid), encoding="utf-8")
+time.sleep(60)
+""",
+        )
+        env = {"PATH": os.environ.get("PATH", ""), "SUPERPOWERS_HYBRID_AGY_BIN": str(stub)}
+        code, result = self.mod.run_delegation(self._base_argv("agy", timeout="0.4"), env=env)
+        self.assertEqual(code, self.mod.EXIT_TIMEOUT)
+        self.assertEqual(result["status"], "timeout")
+        self.assertTrue(pid_file.exists(), "grandchild should have started before timeout")
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        # Give OS a short moment to finalize reaping
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"grandchild pid {grandchild_pid} leaked after timeout")
+
+    def test_cli_entrypoint_prints_single_json_envelope_and_exits_with_contract_code(self):
+        stub = self._make_stub(
+            "fake_agy_cli",
+            """
+import json
+print(json.dumps({"status": "SUCCESS", "response": "hello from stub"}))
+""",
+        )
+        env = os.environ.copy()
+        env.pop("SUPERPOWERS_HYBRID_DEPTH", None)
+        env["SUPERPOWERS_HYBRID_AGY_BIN"] = str(stub)
+        proc = subprocess.run(
+            [str(DELEGATE_CLI_PATH), *self._base_argv("agy")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["status"], "completed")
 
 
 if __name__ == "__main__":

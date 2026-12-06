@@ -5,6 +5,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
 from typing import Mapping
 
 EXIT_OK = 0
@@ -20,6 +28,22 @@ DEPTH_ENV_VAR = "SUPERPOWERS_HYBRID_DEPTH"
 VALID_HARNESSES = ("codex", "agy")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_ACCESS = ("read-only", "workspace-write")
+
+BINARY_ENV_OVERRIDES = {
+    "codex": "SUPERPOWERS_HYBRID_CODEX_BIN",
+    "agy": "SUPERPOWERS_HYBRID_AGY_BIN",
+}
+
+PERMISSION_WARNING_PATTERNS = (
+    re.compile(r"soft-denied", re.IGNORECASE),
+    re.compile(r"requires approval", re.IGNORECASE),
+    re.compile(r"approval required", re.IGNORECASE),
+    re.compile(r"permission denied", re.IGNORECASE),
+    re.compile(r"blocked by (?:a )?deny rule", re.IGNORECASE),
+    re.compile(r"tool .* denied", re.IGNORECASE),
+)
+
+CODEX_ERROR_EVENT_TYPES = frozenset({"error", "turn.failed", "response.failed"})
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -145,3 +169,433 @@ def build_command(
         return cmd, None
 
     raise ValueError(f"Unsupported harness: {args.harness}")
+
+
+def resolve_binary(harness: str, env: Mapping[str, str]) -> str | None:
+    override_var = BINARY_ENV_OVERRIDES.get(harness)
+    if override_var and env.get(override_var):
+        candidate = env[override_var]
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+        return shutil.which(candidate, path=env.get("PATH", ""))
+    return shutil.which(harness, path=env.get("PATH", ""))
+
+
+def detect_permission_warnings(text: str) -> list[str]:
+    warnings: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if any(pattern.search(stripped) for pattern in PERMISSION_WARNING_PATTERNS):
+            warnings.append(stripped)
+    return warnings
+
+
+def parse_agy_output(
+    stdout_text: str,
+    stderr_text: str,
+) -> tuple[bool, str, str | None, str | None, list[str], str | None]:
+    """Return (agent_response_ok, status, clean_response, observed_model, permission_warnings, error)."""
+    warnings = detect_permission_warnings(stderr_text)
+    raw = stdout_text.strip()
+    if not raw:
+        if warnings:
+            return False, "permission_blocked", None, None, warnings, "Permission blocked in headless agy run."
+        return False, "invalid_output", None, None, warnings, "Empty stdout from agy --output-format json."
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        if warnings:
+            return False, "permission_blocked", None, None, warnings, f"Permission blocked; invalid JSON ({exc})."
+        return False, "invalid_output", None, None, warnings, f"Malformed JSON from agy: {exc}"
+
+    if not isinstance(payload, dict):
+        return False, "invalid_output", None, None, warnings, "Unexpected non-object JSON from agy."
+
+    observed_model = payload.get("model") if isinstance(payload.get("model"), str) else None
+    term_status = payload.get("status")
+    response_text = payload.get("response")
+    err_msg = payload.get("error")
+
+    if warnings:
+        clean = response_text if isinstance(response_text, str) and response_text.strip() else None
+        return (
+            False,
+            "permission_blocked",
+            clean,
+            observed_model,
+            warnings,
+            "One or more tool actions were denied or required approval in headless mode.",
+        )
+
+    if term_status != "SUCCESS":
+        reason = str(err_msg) if err_msg else f"agy returned non-SUCCESS status: {term_status!r}"
+        return False, "invalid_output", None, observed_model, warnings, reason
+
+    if not isinstance(response_text, str) or not response_text.strip():
+        return False, "invalid_output", None, observed_model, warnings, "agy returned empty response."
+
+    return True, "completed", response_text, observed_model, warnings, None
+
+
+def parse_codex_output(
+    stdout_text: str,
+    stderr_text: str,
+    output_file: Path,
+) -> tuple[bool, str, str | None, str | None, list[str], str | None]:
+    """Return (agent_response_ok, status, clean_response, observed_model, permission_warnings, error)."""
+    warnings = detect_permission_warnings(stderr_text)
+    observed_model: str | None = None
+    jsonl_errors: list[str] = []
+
+    for line in stdout_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if observed_model is None and isinstance(event.get("model"), str):
+            observed_model = event["model"]
+        ev_type = str(event.get("type", ""))
+        if ev_type in CODEX_ERROR_EVENT_TYPES:
+            msg = event.get("message") or event.get("error") or ev_type
+            jsonl_errors.append(str(msg))
+
+    if jsonl_errors:
+        return False, "invalid_output", None, observed_model, warnings, "; ".join(jsonl_errors)
+
+    if warnings:
+        return (
+            False,
+            "permission_blocked",
+            None,
+            observed_model,
+            warnings,
+            "Permission or sandbox denial detected in codex stderr.",
+        )
+
+    if not output_file.is_file():
+        return False, "invalid_output", None, observed_model, warnings, "codex did not create --output-file."
+
+    content = output_file.read_text(encoding="utf-8", errors="replace")
+    if not content.strip():
+        return False, "invalid_output", None, observed_model, warnings, "codex wrote empty --output-file."
+
+    return True, "completed", content, observed_model, warnings, None
+
+
+def _terminate_process_group(proc: subprocess.Popen) -> tuple[str, str]:
+    """Terminate the child process group cleanly (SIGTERM then SIGKILL) so no descendants survive."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+    try:
+        stdout_text, stderr_text = proc.communicate(timeout=2.0)
+        return stdout_text or "", stderr_text or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout_text, stderr_text = proc.communicate()
+        return stdout_text or "", stderr_text or ""
+
+
+def _make_envelope(
+    *,
+    ok: bool,
+    status: str,
+    process_ok: bool,
+    agent_response_ok: bool,
+    harness: str | None,
+    requested_model: str | None,
+    requested_effort: str | None,
+    observed_model: str | None,
+    access: str | None,
+    cwd: str | None,
+    exit_code: int | None,
+    duration_seconds: float,
+    permission_warnings: list[str],
+    output_file: str | None,
+    log_file: str | None,
+    error: str | None,
+) -> dict:
+    return {
+        "ok": ok,
+        "status": status,
+        "process_ok": process_ok,
+        "agent_response_ok": agent_response_ok,
+        "harness": harness,
+        "requested_model": requested_model,
+        "requested_effort": requested_effort,
+        "observed_model": observed_model,
+        "access": access,
+        "cwd": cwd,
+        "exit_code": exit_code,
+        "duration_seconds": round(duration_seconds, 3),
+        "permission_warnings": permission_warnings,
+        "output_file": output_file,
+        "log_file": log_file,
+        "error": error,
+    }
+
+
+def _write_raw_log(log_path: Path, stdout_text: str, stderr_text: str) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("w", encoding="utf-8") as fh:
+        fh.write("=== STDOUT ===\n")
+        fh.write(stdout_text)
+        if stdout_text and not stdout_text.endswith("\n"):
+            fh.write("\n")
+        fh.write("=== STDERR ===\n")
+        fh.write(stderr_text)
+        if stderr_text and not stderr_text.endswith("\n"):
+            fh.write("\n")
+
+
+def run_delegation(
+    argv: list[str],
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, dict]:
+    started = time.monotonic()
+    active_env = dict(os.environ if env is None else env)
+
+    try:
+        args = parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_INVALID_ARGS, _make_envelope(
+            ok=False,
+            status="invalid_args",
+            process_ok=False,
+            agent_response_ok=False,
+            harness=None,
+            requested_model=None,
+            requested_effort=None,
+            observed_model=None,
+            access=None,
+            cwd=None,
+            exit_code=None,
+            duration_seconds=time.monotonic() - started,
+            permission_warnings=[],
+            output_file=None,
+            log_file=None,
+            error=f"Invalid CLI arguments (exit {exc.code}).",
+        )
+
+    cwd_path = Path(args.cwd)
+    if not cwd_path.is_dir():
+        return EXIT_INVALID_ARGS, _make_envelope(
+            ok=False,
+            status="invalid_args",
+            process_ok=False,
+            agent_response_ok=False,
+            harness=args.harness,
+            requested_model=args.model,
+            requested_effort=args.effort,
+            observed_model=None,
+            access=args.access,
+            cwd=args.cwd,
+            exit_code=None,
+            duration_seconds=time.monotonic() - started,
+            permission_warnings=[],
+            output_file=args.output_file,
+            log_file=args.log_file,
+            error=f"--cwd does not exist or is not a directory: {args.cwd}",
+        )
+
+    if args.prompt_file == "-":
+        prompt_text = sys.stdin.read()
+    else:
+        prompt_path = Path(args.prompt_file)
+        if not prompt_path.is_file():
+            return EXIT_INVALID_ARGS, _make_envelope(
+                ok=False,
+                status="invalid_args",
+                process_ok=False,
+                agent_response_ok=False,
+                harness=args.harness,
+                requested_model=args.model,
+                requested_effort=args.effort,
+                observed_model=None,
+                access=args.access,
+                cwd=args.cwd,
+                exit_code=None,
+                duration_seconds=time.monotonic() - started,
+                permission_warnings=[],
+                output_file=args.output_file,
+                log_file=args.log_file,
+                error=f"--prompt-file does not exist: {args.prompt_file}",
+            )
+        prompt_text = prompt_path.read_text(encoding="utf-8")
+
+    allowed, depth = check_recursion_guard(active_env, args.allow_nested)
+    if not allowed:
+        return EXIT_RECURSION, _make_envelope(
+            ok=False,
+            status="blocked_recursion",
+            process_ok=False,
+            agent_response_ok=False,
+            harness=args.harness,
+            requested_model=args.model,
+            requested_effort=args.effort,
+            observed_model=None,
+            access=args.access,
+            cwd=args.cwd,
+            exit_code=None,
+            duration_seconds=time.monotonic() - started,
+            permission_warnings=[],
+            output_file=args.output_file,
+            log_file=args.log_file,
+            error=f"Nested delegation blocked ({DEPTH_ENV_VAR}={depth}). Pass --allow-nested only when explicitly authorized.",
+        )
+
+    binary = resolve_binary(args.harness, active_env)
+    if not binary:
+        return EXIT_MISSING_BINARY, _make_envelope(
+            ok=False,
+            status="missing_binary",
+            process_ok=False,
+            agent_response_ok=False,
+            harness=args.harness,
+            requested_model=args.model,
+            requested_effort=args.effort,
+            observed_model=None,
+            access=args.access,
+            cwd=args.cwd,
+            exit_code=None,
+            duration_seconds=time.monotonic() - started,
+            permission_warnings=[],
+            output_file=args.output_file,
+            log_file=args.log_file,
+            error=f"Executable for harness '{args.harness}' was not found in PATH.",
+        )
+
+    output_path = Path(args.output_file)
+    log_path = Path(args.log_file)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        output_path.unlink()
+
+    cmd, stdin_text = build_command(args, binary, prompt_text)
+    child_env = dict(active_env)
+    child_env[DEPTH_ENV_VAR] = str(depth + 1)
+
+    timeout_val = args.timeout if args.timeout > 0 else None
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd_path),
+        env=child_env,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+    try:
+        stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_val)
+    except subprocess.TimeoutExpired:
+        partial_out, partial_err = _terminate_process_group(proc)
+        _write_raw_log(log_path, partial_out, partial_err)
+        return EXIT_TIMEOUT, _make_envelope(
+            ok=False,
+            status="timeout",
+            process_ok=False,
+            agent_response_ok=False,
+            harness=args.harness,
+            requested_model=args.model,
+            requested_effort=args.effort,
+            observed_model=None,
+            access=args.access,
+            cwd=args.cwd,
+            exit_code=proc.returncode,
+            duration_seconds=time.monotonic() - started,
+            permission_warnings=detect_permission_warnings(partial_err),
+            output_file=args.output_file,
+            log_file=args.log_file,
+            error=f"Child process timed out after {args.timeout}s and its process group was terminated.",
+        )
+
+    stdout_text = stdout_text or ""
+    stderr_text = stderr_text or ""
+    _write_raw_log(log_path, stdout_text, stderr_text)
+
+    process_ok = proc.returncode == 0
+    if not process_ok:
+        warnings = detect_permission_warnings(stderr_text)
+        err_detail = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else f"Subprocess exited with code {proc.returncode}."
+        return EXIT_FAILED, _make_envelope(
+            ok=False,
+            status="failed",
+            process_ok=False,
+            agent_response_ok=False,
+            harness=args.harness,
+            requested_model=args.model,
+            requested_effort=args.effort,
+            observed_model=None,
+            access=args.access,
+            cwd=args.cwd,
+            exit_code=proc.returncode,
+            duration_seconds=time.monotonic() - started,
+            permission_warnings=warnings,
+            output_file=args.output_file,
+            log_file=args.log_file,
+            error=err_detail,
+        )
+
+    if args.harness == "agy":
+        agent_ok, status, clean_response, observed_model, warnings, err = parse_agy_output(
+            stdout_text, stderr_text
+        )
+        if clean_response is not None:
+            output_path.write_text(clean_response, encoding="utf-8")
+    else:
+        agent_ok, status, _clean, observed_model, warnings, err = parse_codex_output(
+            stdout_text, stderr_text, output_path
+        )
+
+    ok = process_ok and agent_ok
+    if ok:
+        final_code = EXIT_OK
+    elif status == "permission_blocked":
+        final_code = EXIT_PERMISSION_BLOCKED
+    else:
+        final_code = EXIT_INVALID_OUTPUT
+
+    return final_code, _make_envelope(
+        ok=ok,
+        status=status,
+        process_ok=process_ok,
+        agent_response_ok=agent_ok,
+        harness=args.harness,
+        requested_model=args.model,
+        requested_effort=args.effort,
+        observed_model=observed_model,
+        access=args.access,
+        cwd=args.cwd,
+        exit_code=proc.returncode,
+        duration_seconds=time.monotonic() - started,
+        permission_warnings=warnings,
+        output_file=args.output_file,
+        log_file=args.log_file,
+        error=err,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    code, envelope = run_delegation(sys.argv[1:] if argv is None else argv)
+    print(json.dumps(envelope, ensure_ascii=False))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
