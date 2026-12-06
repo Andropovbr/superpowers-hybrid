@@ -1,0 +1,119 @@
+import importlib.util
+import json
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+INSTALL_PY = REPO_ROOT / "scripts" / "install.py"
+
+
+def load_installer():
+    spec = importlib.util.spec_from_file_location("install_script", str(INSTALL_PY))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fake_home = Path(self.tmp.name) / "home"
+        self.fake_home.mkdir()
+        self.agy_log = Path(self.tmp.name) / "agy_calls.jsonl"
+        self.fake_agy = Path(self.tmp.name) / "fake_agy"
+        self.fake_agy.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path({str(self.agy_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+print("ok")
+""",
+            encoding="utf-8",
+        )
+        self.fake_agy.chmod(self.fake_agy.stat().st_mode | stat.S_IXUSR)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _read_agy_calls(self) -> list[list[str]]:
+        if not self.agy_log.exists():
+            return []
+        return [json.loads(line) for line in self.agy_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_install_creates_delegate_cli_and_codex_symlinks_and_invokes_agy_plugin_install(self):
+        mod = load_installer()
+        res1 = mod.install_all(home=self.fake_home, agy_bin=str(self.fake_agy))
+        self.assertTrue(res1["ok"])
+
+        cli_link = self.fake_home / ".local" / "bin" / "delegate-cli"
+        skill_link = self.fake_home / ".agents" / "skills" / "superpowers-hybrid"
+        self.assertTrue(cli_link.is_symlink())
+        self.assertEqual(cli_link.resolve(), (REPO_ROOT / "bin" / "delegate-cli").resolve())
+        self.assertTrue(skill_link.is_symlink())
+        self.assertEqual(skill_link.resolve(), (REPO_ROOT / "skills" / "superpowers-hybrid").resolve())
+        self.assertEqual(self._read_agy_calls(), [["plugin", "install", str(REPO_ROOT)]])
+
+        # Idempotent re-install
+        res2 = mod.install_all(home=self.fake_home, agy_bin=str(self.fake_agy))
+        self.assertTrue(res2["ok"])
+        self.assertEqual(cli_link.resolve(), (REPO_ROOT / "bin" / "delegate-cli").resolve())
+        self.assertEqual(skill_link.resolve(), (REPO_ROOT / "skills" / "superpowers-hybrid").resolve())
+
+    def test_install_refuses_to_overwrite_unrelated_existing_path_without_force(self):
+        mod = load_installer()
+        existing = self.fake_home / ".agents" / "skills" / "superpowers-hybrid"
+        existing.mkdir(parents=True)
+        marker = existing / "keep.txt"
+        marker.write_text("do not clobber", encoding="utf-8")
+
+        with self.assertRaises(FileExistsError):
+            mod.install_all(home=self.fake_home, skip_agy_plugin=True)
+        self.assertTrue(marker.is_file())
+        self.assertFalse(existing.is_symlink())
+
+    def test_uninstall_removes_only_matching_symlinks_and_calls_agy_uninstall(self):
+        mod = load_installer()
+        mod.install_all(home=self.fake_home, agy_bin=str(self.fake_agy))
+
+        # Replace delegate-cli with an unrelated symlink to confirm uninstall won't remove foreign links
+        foreign_target = Path(self.tmp.name) / "other_tool"
+        foreign_target.write_text("other", encoding="utf-8")
+        cli_link = self.fake_home / ".local" / "bin" / "delegate-cli"
+        cli_link.unlink()
+        cli_link.symlink_to(foreign_target)
+
+        res = mod.uninstall_all(home=self.fake_home, agy_bin=str(self.fake_agy))
+        self.assertTrue(res["ok"])
+
+        skill_link = self.fake_home / ".agents" / "skills" / "superpowers-hybrid"
+        self.assertFalse(skill_link.exists() or skill_link.is_symlink())
+        # Foreign symlink must stay intact
+        self.assertTrue(cli_link.is_symlink())
+        self.assertEqual(cli_link.resolve(), foreign_target.resolve())
+        self.assertIn(["plugin", "uninstall", "superpowers-hybrid"], self._read_agy_calls())
+
+    def test_init_config_writes_optional_global_config_without_model_names(self):
+        mod = load_installer()
+        res = mod.install_all(home=self.fake_home, skip_agy_plugin=True, init_config=True)
+        self.assertTrue(res["ok"])
+
+        cfg_path = self.fake_home / ".config" / "superpowers-hybrid" / "config.json"
+        self.assertTrue(cfg_path.is_file())
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["enabled"], True)
+        self.assertEqual(cfg["review_frequency"], "per-task")
+        self.assertEqual(cfg["phase_preferences"], {})
+
+        # Does not overwrite existing user config
+        cfg["review_frequency"] = "final-only"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        mod.install_all(home=self.fake_home, skip_agy_plugin=True, init_config=True)
+        cfg_after = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_after["review_frequency"], "final-only")
+
+
+if __name__ == "__main__":
+    unittest.main()
