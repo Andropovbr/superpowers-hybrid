@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Minimal cross-harness invocation adapter for superpowers-hybrid (V1, Linux/WSL)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from typing import Mapping
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_INVALID_ARGS = 2
+EXIT_RECURSION = 3
+EXIT_MISSING_BINARY = 4
+EXIT_TIMEOUT = 5
+EXIT_PERMISSION_BLOCKED = 6
+EXIT_INVALID_OUTPUT = 7
+
+DEPTH_ENV_VAR = "SUPERPOWERS_HYBRID_DEPTH"
+VALID_HARNESSES = ("codex", "agy")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+VALID_ACCESS = ("read-only", "workspace-write")
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="delegate-cli",
+        description="Stateless CLI invocation adapter for codex exec and agy -p.",
+    )
+    parser.add_argument("--harness", required=True, choices=VALID_HARNESSES)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--effort", choices=VALID_EFFORTS, default=None)
+    parser.add_argument("--access", required=True, choices=VALID_ACCESS)
+    parser.add_argument("--cwd", required=True)
+    parser.add_argument("--prompt-file", required=True)
+    parser.add_argument("--output-file", required=True)
+    parser.add_argument("--log-file", required=True)
+    parser.add_argument("--timeout", type=float, default=600.0)
+    parser.add_argument("--add-dir", action="append", default=[])
+    parser.add_argument("--allow-nested", action="store_true", default=False)
+    args = parser.parse_args(argv)
+    if args.timeout < 0:
+        parser.error("--timeout must be >= 0")
+    return args
+
+
+def check_recursion_guard(env: Mapping[str, str], allow_nested: bool) -> tuple[bool, int]:
+    """Accidental-delegation guard (not a security boundary)."""
+    raw = env.get(DEPTH_ENV_VAR, "0").strip()
+    if raw == "":
+        depth = 0
+    else:
+        try:
+            depth = int(raw)
+        except ValueError:
+            depth = 1
+        if depth < 0:
+            depth = 1
+
+    if depth >= 1 and not allow_nested:
+        return False, depth
+    return True, depth
+
+
+def build_agy_settings(access: str) -> dict:
+    if access == "read-only":
+        return {
+            "toolPermission": "request-review",
+            "enableTerminalSandbox": True,
+            "allowNonWorkspaceAccess": False,
+            "permissions": {
+                "deny": [
+                    "write_file(*)",
+                    "command(*)",
+                    "mcp(*)",
+                ]
+            },
+        }
+    if access == "workspace-write":
+        return {
+            "agentMode": "auto",
+            "toolPermission": "proceed-in-sandbox",
+            "enableTerminalSandbox": True,
+            "allowNonWorkspaceAccess": False,
+        }
+    raise ValueError(f"Unsupported access mode: {access}")
+
+
+def build_command(
+    args: argparse.Namespace,
+    binary: str,
+    prompt_text: str,
+) -> tuple[list[str], str | None]:
+    if args.harness == "codex":
+        cmd = [
+            binary,
+            "exec",
+            "-C",
+            args.cwd,
+            "-m",
+            args.model,
+        ]
+        if args.effort:
+            cmd.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
+        cmd.extend(["-s", args.access])
+        for extra_dir in args.add_dir:
+            cmd.extend(["--add-dir", extra_dir])
+        cmd.extend(
+            [
+                "--ephemeral",
+                "--json",
+                "-o",
+                args.output_file,
+                "-",
+            ]
+        )
+        return cmd, prompt_text
+
+    if args.harness == "agy":
+        settings_json = json.dumps(build_agy_settings(args.access), separators=(",", ":"))
+        cmd = [
+            binary,
+            "-p",
+            prompt_text,
+            "--model",
+            args.model,
+        ]
+        if args.effort:
+            cmd.extend(["--effort", args.effort])
+        cmd.extend(
+            [
+                "--output-format",
+                "json",
+                "--sandbox",
+                "--disable-slash-commands",
+                "--settings",
+                settings_json,
+            ]
+        )
+        if args.timeout and args.timeout > 0:
+            timeout_secs = max(1, int(args.timeout))
+            cmd.extend(["--print-timeout", f"{timeout_secs}s"])
+        for extra_dir in args.add_dir:
+            cmd.extend(["--add-dir", extra_dir])
+        return cmd, None
+
+    raise ValueError(f"Unsupported harness: {args.harness}")
