@@ -1,0 +1,85 @@
+# superpowers-hybrid (V1)
+
+Minimal, globally installable complementary layer over **Superpowers** enabling
+human-gated, bidirectional delegation between **Codex** and **Antigravity (`agy`)**
+on Linux/WSL.
+
+Superpowers remains completely untouched and continues to own brainstorming,
+planning, git worktrees, TDD, briefs, review packages, verification, and the
+canonical `progress.md` ledger.
+
+## Architecture Boundary
+
+- **`skills/superpowers-hybrid/`** — Single canonical skill source shared by
+  Codex (symlink in `~/.agents/skills/superpowers-hybrid`) and Antigravity
+  (native plugin via root `plugin.json`). Handles dynamic model discovery,
+  session review frequency (`per-task`, `per-group`, `final-only`), human gates,
+  and ledger-compatible resumption (`hybrid-session.md` alongside untouched
+  `progress.md`).
+- **`bin/delegate-cli`** — Stateless Python 3.10+ stdlib CLI invocation adapter
+  linked once into `~/.local/bin/delegate-cli`. Performs **no** routing,
+  **no** Git commands, **no** ledger access, **no** scheduling, and **no**
+  automatic retries/fallbacks/escalations. Separates raw logs (`--log-file`) from
+  clean output (`--output-file`), cleans up child process groups on timeout, and
+  distinguishes `process_ok` from `agent_response_ok`.
+- **`scripts/install.py`** — Idempotent global installer/uninstaller for Linux/WSL.
+- **`scripts/smoke_test.py`** — Opt-in manual disposable-directory smoke test
+  to empirically verify real `read-only` and `workspace-write` CLI isolation.
+
+## Global Installation (Linux/WSL)
+
+Run once from this repository (never required per project):
+
+```bash
+python3 scripts/install.py install
+# Optional: seed ~/.config/superpowers-hybrid/config.json without model names
+python3 scripts/install.py install --init-config
+```
+
+Check status or uninstall cleanly:
+
+```bash
+python3 scripts/install.py status
+python3 scripts/install.py uninstall
+```
+
+## Activation and Configuration Precedence
+
+- **Explicit activation by default:** Codex loads the skill only on explicit
+  invocation (`allow_implicit_invocation: false`); Antigravity supports explicit
+  opt-in plus native `agy plugin disable/enable superpowers-hybrid`.
+- **Precedence:** Session prompt (`superpowers-hybrid on|off`, routing, review
+  frequency) > optional `<repo>/.superpowers-hybrid.json` > optional
+  `~/.config/superpowers-hybrid/config.json` > skill defaults.
+
+## Automated Tests (Offline)
+
+Runs completely offline with fake CLI stubs (zero paid model calls, zero global
+state modified):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## Opt-In Live Smoke Tests (Manual)
+
+Validates real `read-only` isolation and `workspace-write` execution inside a
+disposable `/tmp` Git repository (requires an explicit `--model` argument):
+
+```bash
+python3 scripts/smoke_test.py --harness agy --model <model-id> --mode all
+python3 scripts/smoke_test.py --harness codex --model <model-id> --mode all
+```
+
+## Known V1 Limitations
+
+- Targets Linux/WSL only (Python 3.10+ stdlib).
+- No `--resume` on external CLI workers; follow-up fixes run as independent
+  artifact-backed invocations using Superpowers briefs/reports.
+- Antigravity `read-only` isolation relies on ephemeral `--settings` deny rules
+  (`write_file(*)`, `command(*)`, `mcp(*)`) plus `--sandbox`, not an OS
+  read-only mount; always confirm behavior with `scripts/smoke_test.py`.
+- `SUPERPOWERS_HYBRID_DEPTH` prevents accidental recursive delegation and is not
+  a security boundary.
+- Cross-harness invocations from a sandboxed host session typically require user
+  approval to access the target CLI's network and credential directory.
