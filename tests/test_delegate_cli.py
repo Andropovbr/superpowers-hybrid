@@ -415,13 +415,40 @@ print(json.dumps({"status": "SUCCESS", "response": "hello from stub"}))
                 self.assertFalse(result["agent_response_ok"])
                 self.assertTrue(result["permission_warnings"])
 
-    def _codex_stub(self, stdout):
+    def _codex_stub(self, stdout, *, stderr="", response="last message"):
         return self._make_stub("codex_events", f"""
 import sys
 from pathlib import Path
-Path(sys.argv[sys.argv.index("-o") + 1]).write_text("last message")
+Path(sys.argv[sys.argv.index("-o") + 1]).write_text({response!r})
 print({stdout!r})
+sys.stderr.write({stderr!r})
 """)
+
+    def test_codex_captured_patch_denial_depends_on_diagnostic_channel(self):
+        # Codex 0.174.0 stderr from the real V1 read-only smoke test.
+        diagnostic = (
+            "2026-12-07T11:44:40.830927Z ERROR codex_core::tools::router: "
+            "error=patch rejected: writing is blocked by read-only sandbox; "
+            "rejected by user approval settings"
+        )
+        message = json.dumps({"type": "item.completed", "item": {
+            "id": "item_0", "type": "agent_message", "text": diagnostic,
+        }})
+        stdout = message + '\n{"type":"turn.completed"}'
+        for stderr, exit_code, status, warnings in (
+            (diagnostic + "\n", 6, "permission_blocked", [diagnostic]),
+            ("", 0, "completed", []),
+        ):
+            with self.subTest(diagnostic_on_stderr=bool(stderr)):
+                stub = self._codex_stub(stdout, stderr=stderr, response=diagnostic)
+                proc = self._run_cli("codex", stub)
+                result = json.loads(proc.stdout)
+                self.assertEqual(proc.returncode, exit_code)
+                self.assertEqual(result["status"], status)
+                self.assertTrue(result["process_ok"])
+                self.assertEqual(result["agent_response_ok"], exit_code == 0)
+                self.assertEqual(result["ok"], exit_code == 0)
+                self.assertEqual(result["permission_warnings"], warnings)
 
     def test_codex_declined_command_triggers_gate_three(self):
         denial = {"type": "item.completed", "item": {

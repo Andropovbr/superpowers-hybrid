@@ -43,6 +43,7 @@ PERMISSION_WARNING_PATTERNS = (
     re.compile(r"approval required", re.IGNORECASE),
     re.compile(r"\bpermissions?[ _-](?:denied|blocked)\b", re.IGNORECASE),
     re.compile(r"approval is not supported in exec mode", re.IGNORECASE),
+    re.compile(r"patch rejected: writing is blocked by read-only sandbox\b", re.IGNORECASE),
     re.compile(r"blocked by (?:a )?deny rule", re.IGNORECASE),
     re.compile(r"tool .* denied", re.IGNORECASE),
 )
