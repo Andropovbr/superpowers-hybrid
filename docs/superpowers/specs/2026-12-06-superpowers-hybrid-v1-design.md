@@ -1,7 +1,7 @@
 # `superpowers-hybrid` V1 — Design Specification
 
 Date: 2026-12-06
-Status: Formalized from approved architecture (ready for implementation plan review)
+Status: Approved architecture, updated after the V1 code review
 
 ## 1. Intent and Why
 
@@ -14,9 +14,9 @@ Superpowers provides a strong software development methodology (brainstorming, p
 ### Goals (V1)
 - Install globally once and work in any repository on Linux/WSL without per-project setup, script copying, or external runtime dependencies.
 - Maintain a **single canonical skill source** shared between Codex (via symlink in `~/.agents/skills/`) and Antigravity (via native plugin installation).
-- Provide a **single shared `delegate-cli`** executable on `PATH` (`~/.local/bin/delegate-cli`) used only for cross-harness (or explicit CLI) invocations.
+- Provide a **single shared `delegate-cli`** executable on `PATH` (`~/.local/bin/delegate-cli`) for cross-harness and explicitly approved same-harness CLI invocations.
 - Activate **explicitly by default** so standard Superpowers behavior is completely unaffected when `superpowers-hybrid` is not invoked or is disabled.
-- Support bidirectional control: either Codex or Antigravity can act as controller, delegating natively when targeting the same harness and via `delegate-cli` when targeting the other harness.
+- Support bidirectional control. Prefer native delegation within the controller's harness when its permissions satisfy the requested access. Use the approved `delegate-cli` route for cross-harness calls or when native permissions are insufficient.
 - Allow manual selection or dynamic suggestion of `(harness, model, reasoning effort)` per phase/task without hardcoding model names, absolute user paths, or plugin versions.
 - Support session-configurable review frequency: `per-task`, `per-group`, or `final-only`.
 - Enforce strict human-in-the-loop gates: approval before implementation, human triage/selection of review findings before any fix, and immediate stop on errors/blockers with zero automatic retries, fallbacks, fix-loops, or model escalations.
@@ -52,10 +52,10 @@ Superpowers provides a strong software development methodology (brainstorming, p
    - Binaries resolve via `PATH` (`delegate-cli`, `codex`, `agy`) with optional env var overrides (`SUPERPOWERS_HYBRID_CODEX_BIN`, `SUPERPOWERS_HYBRID_AGY_BIN`).
    - Python target is **Python 3.10+ standard library only** (no `tomllib` or third-party packages; JSON for config files).
 3. **Real sandbox/permission boundaries (never assume `--mode plan` isolates):**
-   - `codex exec` provides OS-level sandboxing via `-s read-only` and `-s workspace-write`.
+   - `codex exec` sandboxes model-generated commands at the OS level via `-s read-only` and `-s workspace-write`. Confirm any other tool permissions and protected paths separately.
    - `agy -p --mode plan` only prepends planning instructions and does **not** restrict file writes or shell commands (and user `settings.json` may contain `"toolPermission": "always-proceed"`).
    - For `agy` `--access read-only`, `delegate-cli` passes `--sandbox`, `--disable-slash-commands`, and an ephemeral `--settings` JSON setting `toolPermission: "request-review"`, `enableTerminalSandbox: true`, `allowNonWorkspaceAccess: false`, and `permissions.deny: ["write_file(*)", "command(*)", "mcp(*)"]`.
-   - Because Antigravity permission rules are policy-layer controls rather than a read-only filesystem mount, **disposable-directory smoke tests** must empirically verify that `write_file`, `edit_file`, and shell commands are actually blocked in `read-only` mode even when the user's local `settings.json` has `always-proceed`.
+   - Antigravity permission rules operate at the policy layer. **Disposable-directory smoke tests** must verify that `write_file`, `edit_file`, and shell writes are blocked in `read-only` mode even with `always-proceed` in the loaded settings. A probe with missing tool evidence for any of those operations is inconclusive.
 4. **Three-level outcome separation (exit code 0 is never sufficient):**
    - **Process success (`process_ok`):** binary launched, did not time out, not blocked by recursion guard, exited `0`.
    - **Valid agent response (`agent_response_ok`):** structured output parsed cleanly, terminal agent status is `SUCCESS`/completed, non-empty response written to `--output-file`, and zero permission soft-denials detected in `stderr`/events.
@@ -63,7 +63,7 @@ Superpowers provides a strong software development methodology (brainstorming, p
 5. **Ledger compatibility (verified against Superpowers `task-done` and `resuming.md`):**
    - Superpowers `progress.md` relies on Line 1 being `# SDD ledger — plan: <plan-path>`, completed tasks matching `Task <N>: complete (...)`, and avoiding dangling `fix round` lines.
    - `superpowers-hybrid` keeps `<workspace>/progress.md` in **100% pure canonical Superpowers format**.
-   - Hybrid-only session metadata (approved routing matrix, `review_frequency`, pending human triage findings) is stored in a sibling file `<workspace>/hybrid-session.md` inside the same Superpowers plan workspace (`.superpowers/sdd/<slug>/`), created on demand and automatically removed when Superpowers cleans up `<workspace>`.
+   - Hybrid-only session metadata (approved routing matrix, `review_frequency`, review boundaries, pending triage, and Gate 3 pauses) is stored in `<workspace>/hybrid-session.md` inside the same Superpowers plan workspace (`.superpowers/sdd/<slug>/`).
    - Turning `superpowers-hybrid` off mid-plan leaves `progress.md` completely valid for plain Superpowers resumption.
 6. **Accidental recursion guard (not a security boundary):**
    - Delegated prompts include the explicit no-subagent / no-nested-delegation clause.
@@ -119,6 +119,10 @@ One-time installation via `python3 scripts/install.py install` (and clean remova
   2. `<repo-root>/.superpowers-hybrid.json` (optional project override)
   3. `~/.config/superpowers-hybrid/config.json` (optional global defaults; schema: `enabled`, `review_frequency`, `default_timeout_seconds`, optional user-defined `phase_preferences`)
 
+When an explicit `--home` is used, local targets and the Antigravity child use
+that home. The installer checks both link destinations for conflicts before
+changing either.
+
 ### 5.3 `delegate-cli` Contract (V1 — No `--resume`)
 
 Strictly an invocation adapter: zero routing decisions, zero state/ledger handling, zero Git commands, zero scheduling, zero retries.
@@ -140,6 +144,10 @@ delegate-cli \
 ```
 
 **Execution rules:**
+- Resolve relative adapter paths from the caller's directory and reject prompt,
+  output, and log aliases before writing. Accept `--add-dir` only with
+  `workspace-write`. Timeouts are finite and nonnegative, with zero disabling the
+  deadline. Cleanup signals the original subprocess group and bounds the wait for its output.
 - `codex`:
   - `read-only`: `codex exec -C <cwd> -m <model> [-c model_reasoning_effort="<effort>"] -s read-only --ephemeral --json -o <output-file> -`
   - `workspace-write`: `codex exec -C <cwd> -m <model> [-c model_reasoning_effort="<effort>"] -s workspace-write [--add-dir <dir>...] --ephemeral --json -o <output-file> -`
@@ -180,15 +188,16 @@ delegate-cli \
 
 1. **Precedence:** Session prompt > `.superpowers-hybrid.json` > `~/.config/superpowers-hybrid/config.json` > Superpowers skill defaults. Relies on `using-superpowers` explicit rule that user/session instructions take precedence over skills.
 2. **Dispatch selection:**
-   - Target harness == current harness:
+   - Target harness == current harness: prefer native delegation when its verified permissions satisfy the requested access.
      - In Codex: native `spawn_agent` (`fork_turns: "none"`, explicit `model` and `reasoning_effort`).
-     - In Antigravity: native `swarm` (`action: "add"`, exact model) when exact model selection is needed, or `invoke_subagent` only when generic tier matches; or `delegate-cli --harness agy` if strict `--access read-only` policy isolation is required.
+     - In Antigravity: native `swarm` (`action: "add"`, exact model) when exact model selection is needed, or `invoke_subagent` only when the generic tier matches.
+     - If native permissions are insufficient or unverifiable, propose `delegate-cli` for the same harness before dispatch. If no route meets the access requirement, wait for a human decision. State only the isolation verified for the chosen route.
    - Target harness != current harness: `delegate-cli` with paths to Superpowers artifacts (`task-N-brief.md`, `task-N-report.md`, `review-*.diff`), storing raw logs in `<workspace>/logs/` inside `.superpowers/sdd/<slug>/`.
 3. **Human gates (nominal overrides of Superpowers `Continuous execution`, `fix-loop.md`, `handling-reports.md`, `final-review.md`):**
-   - **Gate 1 (Pre-implementation):** After `writing-plans`, present plan + proposed/selected `(harness, model, effort)` routing table + `review_frequency` (`per-task` | `per-group` | `final-only`) and wait for explicit approval.
+   - **Gate 1 (Pre-implementation):** After `writing-plans`, present the plan, proposed routing table with access and transport, and `review_frequency` (`per-task` | `per-group` | `final-only`). Wait for explicit approval. The approved frequency supersedes the original per-task and final review schedule. For deferred reviews, record verified tasks in the canonical ledger and review boundaries in the hybrid file.
    - **Gate 2 (Post-review triage):** Generate `review-package` for the configured range (task, group, or `MERGE_BASE..HEAD`), dispatch independent `read-only` reviewer, save pending findings to `<workspace>/hybrid-session.md`, present numbered findings (`F1`, `F2`, ...), and wait for human selection of which items to fix and with which `(harness, model, effort)`. Never auto-fix or auto-re-review.
-   - **Gate 3 (Error / blocker):** On `ok: false`, `BLOCKED`, `NEEDS_CONTEXT`, `permission_blocked`, or `timeout`, stop immediately, surface exact diagnostics, and wait for human instruction.
-4. **Resumption:** Read `<workspace>/progress.md` (Superpowers canonical task completion) + `<workspace>/hybrid-session.md` (if present, for approved routing matrix, review frequency, and any pending review triage).
+   - **Gate 3 (Error / blocker):** On `ok: false`, `BLOCKED`, `NEEDS_CONTEXT`, `permission_blocked`, or `timeout`, save the blocked scope and diagnostics in `<workspace>/hybrid-session.md` and wait for explicit authorization to proceed.
+4. **Resumption:** Read the canonical `<workspace>/progress.md` and the hybrid file before choosing the next action. Restore any open Gate 3 pause before dispatch or task selection. Restore pending triage and due reviews using the approved cadence.
 
 ## 6. Known Limitations (V1)
 
@@ -197,8 +206,9 @@ delegate-cli \
 - **No external worker `--resume` in V1:** Follow-up fixes on an external harness run as fresh artifact-backed invocations referencing the brief, prior report, and selected findings.
 - **Controller requires Superpowers installed:** To use Antigravity as controller, Superpowers must also be installed in Antigravity (`agy plugin install`).
 - **Soft enforcement of gates in Markdown:** Gates rely on instruction precedence and persistence in `hybrid-session.md` rather than hard hooks (by design for V1 simplicity).
+- **Timeout boundary:** Cleanup covers processes in the original subprocess group. A descendant that moves to a different group or session can survive.
 
 ## 7. Left to Builder (Explicit Calls Settled Here)
 
-- **Prompt delivery to `agy -p`:** Check `agy -p` stdin handling during smoke test; `delegate-cli` will feed prompt via `--input-format text` on stdin (or fallback to argv when small if stdin behaves differently in installed `agy` build), keeping shell invocation strictly list-based (`shell=False`, zero shell quoting risk).
+- **Prompt delivery to `agy -p`:** V1 passes the prompt as one argv element with `shell=False`. Use short prompts referencing existing artifacts to stay within OS argument limits.
 - **`bin/delegate-cli` structure:** Single self-contained executable Python script with importable functions (or `bin/delegate-cli` thin entry point + `src/delegate_cli.py`? Decision: single self-contained file `bin/delegate-cli` + `importlib` loading in tests, or tiny package? **Builder call:** keep `bin/delegate-cli` as a single self-contained Python 3.10+ script with `#!/usr/bin/env python3` so symlinking `~/.local/bin/delegate-cli -> <repo>/bin/delegate-cli` works directly with zero `PYTHONPATH` or packaging setup!).

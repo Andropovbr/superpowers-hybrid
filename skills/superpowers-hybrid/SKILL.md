@@ -42,6 +42,8 @@ this skill is active you **MUST override**:
   `references/fix-loop.md`, `references/handling-reports.md` (auto-escalation),
   and `references/final-review.md` (automatic fix wave).
 - `executing-plans` `Continuous execution` and automatic final-review fix passes.
+- The original per-task and final review schedule. Follow the frequency approved
+  at Gate 1 and the ledger rules in [routing-and-gates.md](references/routing-and-gates.md).
 - Automatic `Model Selection` whenever the user supplies or approves an explicit
   routing table.
 
@@ -65,26 +67,34 @@ follow its rules for:
   present numbered findings (`F1`, `F2`, ...), and wait for human selection of
   which items to fix and with which `(harness, model, effort)`.
 - **Gate 3:** On any worker failure, `BLOCKED`, `NEEDS_CONTEXT`, timeout, or
-  `permission_blocked`, stop immediately with exact diagnostics and wait for
-  human instruction.
+  `permission_blocked`, record the blocked scope and exact diagnostics in
+  `<workspace>/hybrid-session.md`. Stop and wait for explicit human authorization
+  to proceed, including after resumption.
 
 ## 4. Hybrid Dispatch Rules
 
+At Gate 1, verify the available permission controls for each proposed route.
 Before every dispatch, print one visible routing line naming the scope, target
-harness, model, effort, access mode, and transport (`native` or `delegate-cli`).
+harness, model, effort, verified access mode, and transport (`native` or
+`delegate-cli`). Include any limits of the permission controls.
 
-- **Same harness as controller:**
-  - In **Codex**: use native `spawn_agent` with `fork_turns: "none"`, explicit
+- **Same harness as controller:** Prefer native delegation when its effective
+  permissions satisfy the requested access. A prompt instruction by itself
+  cannot establish filesystem isolation.
+  - In **Codex**: use `spawn_agent` with `fork_turns: "none"`, explicit
     `model`, and explicit `reasoning_effort`.
   - In **Antigravity**: use native `swarm` (`action: "add"`) when exact model
-    selection is needed, or `invoke_subagent` only when a generic tier suffices;
-    use `delegate-cli --harness agy` when strict policy-layer `read-only`
-    isolation is needed.
-- **Other harness (cross-harness):**
+    selection is needed, or `invoke_subagent` only when a generic tier suffices.
+  - If native permissions cannot be verified or are insufficient, propose
+    `delegate-cli` for the same harness as part of the approved routing.
+- **Other harness (cross-harness) or approved same-harness CLI route:**
   - Read [cli-contract.md](references/cli-contract.md) and invoke `delegate-cli`
     from `PATH` (independent execution, no `--resume`).
   - Keep raw logs in `<workspace>/logs/` and read only the compact JSON envelope
     plus the clean output or task report file.
+- If no available route satisfies the requested permissions, surface the
+  limitation and wait for the human to decide. Changes to approved routing
+  require human approval before dispatch.
 - **Mandatory prompt clause for every worker (native or external):**
   Include an explicit instruction prohibiting subagent spawning and prohibiting
   invoking `delegate-cli`, `codex`, or `agy`. Note that `SUPERPOWERS_HYBRID_DEPTH`
@@ -96,7 +106,8 @@ harness, model, effort, access mode, and transport (`native` or `delegate-cli`).
   (Line 1 `# SDD ledger — plan: <plan-path>`, completed tasks as
   `Task <N>: complete (...)`, and **never** write `fix round` lines).
 - Store hybrid-only session state (approved routing table, `review_frequency`,
-  pending Gate 2 review findings) in `<workspace>/hybrid-session.md` inside the
+  pending Gate 2 findings and any Gate 3 pause) in `<workspace>/hybrid-session.md` inside the
   same Superpowers workspace directory (`.superpowers/sdd/<slug>/`).
-- On resumption, read `<workspace>/progress.md` first for completed tasks, then
-  `<workspace>/hybrid-session.md` (if present) for routing and pending triage.
+- On resumption, read `<workspace>/progress.md` for completed tasks and
+  `<workspace>/hybrid-session.md` for routing, pending triage, and Gate 3 pauses
+  before choosing the next action.

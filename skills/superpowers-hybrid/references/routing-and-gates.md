@@ -21,13 +21,24 @@ Confirm one mode at Gate 1 (configurable per session):
 
 | Mode | When independent review runs | `review-package` range |
 | :--- | :--- | :--- |
-| `per-task` | After each completed task | `TASK_BASE..HEAD` |
+| `per-task` | After verifying each implementation, before recording task completion | `TASK_BASE..HEAD` |
 | `per-group` | After each agreed group of tasks (e.g., Tasks 1–2, Tasks 3–4) | `GROUP_BASE..HEAD` |
 | `final-only` | Once after all planned tasks complete | `MERGE_BASE..HEAD` |
 
 In all three modes, independent review runs in `read-only` access mode using
 Superpowers' `task-reviewer-prompt.md` or `code-reviewer.md` plus the generated
-`review-package` diff file.
+`review-package` diff file. The approved frequency takes precedence over the
+original per-task and final review schedule while hybrid mode is active.
+
+- In `per-task`, record canonical completion after implementation verification
+  and human resolution of any review findings for that task.
+- In `per-group` and `final-only`, record canonical task completion after
+  implementation verification. At the approved review boundary, review the full
+  range and apply Gate 2 before proceeding past that boundary.
+- Keep the review boundary and its pending or resolved state in
+  `hybrid-session.md` so resumption neither skips a due review nor repeats a
+  resolved one. Use canonical `Task <N>: complete (...)` lines for verified work.
+  Add review state only to the hybrid file.
 
 ## 3. The Three Human Gates
 
@@ -36,6 +47,10 @@ After `writing-plans` saves the plan:
 1. Present the plan link.
 2. Present the proposed (or user-supplied) routing matrix:
    `Phase / Task | Harness | Model | Effort | Access | Transport`
+   Verify that the proposed transport can enforce the requested access. Prefer
+   native delegation in the same harness when it meets that requirement. If
+   native delegation cannot meet it, propose the CLI route, including for the
+   same harness. If neither route can meet it, pause for a human decision.
 3. Present the proposed `review_frequency` (and task groupings if `per-group`).
 4. Wait for explicit human approval before creating/starting implementation tasks.
 
@@ -62,6 +77,12 @@ Stop immediately and report diagnostics (never retry, fallback, or escalate) if:
 - A worker reports `BLOCKED` or `NEEDS_CONTEXT`.
 - A worker reports `DONE_WITH_CONCERNS` involving correctness or scope ambiguity.
 
+Before yielding to the human, record an open `Gate 3 Pause` in
+`<workspace>/hybrid-session.md` with the blocked scope, worker status, exact
+diagnostic, log path when available, and the requirement for explicit human
+authorization to proceed. Record the human decision in the same file before
+closing the pause and follow only the authorized action.
+
 ## 4. Three-Level Completion Verification
 
 Never equate `exit_code == 0` (or even `delegate-cli` `ok: true`) with task
@@ -84,5 +105,9 @@ When resuming a plan in either Codex or Antigravity:
 2. Read `<workspace>/progress.md` and `git log` to identify already completed
    tasks (`Task <N>: complete ...`) — never redo them.
 3. Read `<workspace>/hybrid-session.md` if present to restore the approved
-   routing table, `review_frequency`, and any `Pending Review Triage` items.
-4. If `Pending Review Triage` is open, resume directly at Gate 2.
+   routing table, `review_frequency`, review boundaries, and open gates.
+4. If a `Gate 3 Pause` is open, surface the saved diagnostic and wait for
+   explicit human authorization before choosing a next task or re-dispatching.
+   A request to resume the plan alone does not authorize retrying a blocked move.
+5. If `Pending Review Triage` is open, resume directly at Gate 2. Otherwise,
+   check for a due review boundary before selecting the next task.
