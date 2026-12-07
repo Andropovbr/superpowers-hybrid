@@ -81,14 +81,24 @@ def _remove_owned_symlink(link_path: Path, expected_target: Path, *, dry_run: bo
     return "removed"
 
 
-def _run_agy(agy_bin: str | None, args: list[str], *, dry_run: bool) -> dict:
+def _run_agy(agy_bin: str | None, args: list[str], *, dry_run: bool, home: Path | None) -> dict:
     resolved = agy_bin or shutil.which("agy")
     if not resolved:
         return {"status": "skipped_missing_agy", "command": ["agy", *args]}
     cmd = [resolved, *args]
     if dry_run:
         return {"status": "dry_run", "command": cmd}
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    env = None
+    if home is not None:
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith("XDG_") and key != "GEMINI_HOME"
+        }
+        env["HOME"] = str(home.resolve())
+    try:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        return {"status": "error", "command": cmd, "stderr": str(exc)}
     return {
         "status": "ok" if proc.returncode == 0 else "error",
         "exit_code": proc.returncode,
@@ -111,11 +121,17 @@ def install_all(
     home_dir = Path(home) if home is not None else Path.home()
     cli_link, codex_link, config_file = _targets(home_dir, bin_dir)
 
+    # Detect collisions at both destinations before changing either link.
+    cli_state = _ensure_symlink(cli_link, DELEGATE_CLI_SRC, force=force, dry_run=True)
+    codex_state = _ensure_symlink(codex_link, SKILL_SRC, force=force, dry_run=True)
     if not dry_run and DELEGATE_CLI_SRC.is_file():
-        DELEGATE_CLI_SRC.chmod(DELEGATE_CLI_SRC.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-    cli_state = _ensure_symlink(cli_link, DELEGATE_CLI_SRC, force=force, dry_run=dry_run)
-    codex_state = _ensure_symlink(codex_link, SKILL_SRC, force=force, dry_run=dry_run)
+        mode = stat.S_IMODE(DELEGATE_CLI_SRC.stat().st_mode)
+        executable_mode = mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+        if mode != executable_mode:
+            DELEGATE_CLI_SRC.chmod(executable_mode)
+    if not dry_run:
+        cli_state = _ensure_symlink(cli_link, DELEGATE_CLI_SRC, force=force, dry_run=False)
+        codex_state = _ensure_symlink(codex_link, SKILL_SRC, force=force, dry_run=False)
 
     config_state = "skipped"
     if init_config:
@@ -130,7 +146,10 @@ def install_all(
     if skip_agy_plugin:
         agy_result = {"status": "skipped_by_flag"}
     else:
-        agy_result = _run_agy(agy_bin, ["plugin", "install", str(REPO_ROOT)], dry_run=dry_run)
+        agy_result = _run_agy(
+            agy_bin, ["plugin", "install", str(REPO_ROOT)], dry_run=dry_run,
+            home=home_dir if home is not None else None,
+        )
 
     agy_ok = agy_result["status"] in ("ok", "dry_run", "skipped_by_flag", "skipped_missing_agy")
     return {
@@ -159,7 +178,10 @@ def uninstall_all(
     if skip_agy_plugin:
         agy_result = {"status": "skipped_by_flag"}
     else:
-        agy_result = _run_agy(agy_bin, ["plugin", "uninstall", PLUGIN_NAME], dry_run=dry_run)
+        agy_result = _run_agy(
+            agy_bin, ["plugin", "uninstall", PLUGIN_NAME], dry_run=dry_run,
+            home=home_dir if home is not None else None,
+        )
 
     agy_ok = agy_result["status"] in ("ok", "dry_run", "skipped_by_flag", "skipped_missing_agy")
     return {
@@ -188,7 +210,9 @@ def check_status(
                 return "broken_symlink"
         return "non_symlink_exists" if link_path.exists() else "not_installed"
 
-    agy_list = _run_agy(agy_bin, ["plugin", "list"], dry_run=False)
+    agy_list = _run_agy(
+        agy_bin, ["plugin", "list"], dry_run=False, home=home_dir if home is not None else None,
+    )
     return {
         "delegate_cli": {
             "path": str(cli_link),

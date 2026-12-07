@@ -1,9 +1,11 @@
 import importlib.util
 import json
+import os
 import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_PY = REPO_ROOT / "scripts" / "install.py"
@@ -22,13 +24,23 @@ class InstallerTests(unittest.TestCase):
         self.fake_home = Path(self.tmp.name) / "home"
         self.fake_home.mkdir()
         self.agy_log = Path(self.tmp.name) / "agy_calls.jsonl"
+        self.agy_env = Path(self.tmp.name) / "agy_env.jsonl"
+        self.agy_state = Path(self.tmp.name) / "agy-installed"
         self.fake_agy = Path(self.tmp.name) / "fake_agy"
         self.fake_agy.write_text(
             f"""#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 from pathlib import Path
 with Path({str(self.agy_log)!r}).open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\\n")
+with Path({str(self.agy_env)!r}).open("a", encoding="utf-8") as fh:
+    names = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "GEMINI_HOME")
+    fh.write(json.dumps({{name: os.environ.get(name) for name in names}}) + "\\n")
+state = Path({str(self.agy_state)!r})
+if sys.argv[1:3] == ["plugin", "install"]:
+    state.write_text(sys.argv[3], encoding="utf-8")
+elif sys.argv[1:3] == ["plugin", "uninstall"]:
+    state.unlink(missing_ok=True)
 print("ok")
 """,
             encoding="utf-8",
@@ -55,12 +67,14 @@ print("ok")
         self.assertTrue(skill_link.is_symlink())
         self.assertEqual(skill_link.resolve(), (REPO_ROOT / "skills" / "superpowers-hybrid").resolve())
         self.assertEqual(self._read_agy_calls(), [["plugin", "install", str(REPO_ROOT)]])
+        self.assertEqual(self.agy_state.read_text(), str(REPO_ROOT))
 
         # Idempotent re-install
         res2 = mod.install_all(home=self.fake_home, agy_bin=str(self.fake_agy))
         self.assertTrue(res2["ok"])
         self.assertEqual(cli_link.resolve(), (REPO_ROOT / "bin" / "delegate-cli").resolve())
         self.assertEqual(skill_link.resolve(), (REPO_ROOT / "skills" / "superpowers-hybrid").resolve())
+        self.assertEqual(self.agy_state.read_text(), str(REPO_ROOT))
 
     def test_install_refuses_to_overwrite_unrelated_existing_path_without_force(self):
         mod = load_installer()
@@ -73,6 +87,7 @@ print("ok")
             mod.install_all(home=self.fake_home, skip_agy_plugin=True)
         self.assertTrue(marker.is_file())
         self.assertFalse(existing.is_symlink())
+        self.assertFalse((self.fake_home / ".local/bin/delegate-cli").is_symlink())
 
     def test_uninstall_removes_only_matching_symlinks_and_calls_agy_uninstall(self):
         mod = load_installer()
@@ -94,6 +109,10 @@ print("ok")
         self.assertTrue(cli_link.is_symlink())
         self.assertEqual(cli_link.resolve(), foreign_target.resolve())
         self.assertIn(["plugin", "uninstall", "superpowers-hybrid"], self._read_agy_calls())
+        self.assertFalse(self.agy_state.exists())
+        self.assertTrue(mod.uninstall_all(home=self.fake_home, agy_bin=str(self.fake_agy))["ok"])
+        self.assertFalse(self.agy_state.exists())
+        self.assertEqual(cli_link.resolve(), foreign_target.resolve())
 
     def test_init_config_writes_optional_global_config_without_model_names(self):
         mod = load_installer()
@@ -113,6 +132,28 @@ print("ok")
         mod.install_all(home=self.fake_home, skip_agy_plugin=True, init_config=True)
         cfg_after = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(cfg_after["review_frequency"], "final-only")
+
+    def test_explicit_home_is_used_by_agy_for_install_status_and_uninstall(self):
+        mod = load_installer()
+        caller = Path(self.tmp.name) / "caller"
+        caller.mkdir()
+        env = {
+            "HOME": str(caller),
+            "XDG_CONFIG_HOME": str(caller / "config"),
+            "XDG_DATA_HOME": str(caller / "data"),
+            "GEMINI_HOME": str(caller / "gemini"),
+        }
+        kwargs = {"home": self.fake_home, "agy_bin": str(self.fake_agy)}
+        with patch.dict(os.environ, env):
+            mod.install_all(**kwargs)
+            mod.check_status(**kwargs)
+            mod.uninstall_all(**kwargs)
+        received = [json.loads(line) for line in self.agy_env.read_text().splitlines()]
+        self.assertEqual(len(received), 3)
+        for child_env in received:
+            self.assertEqual(child_env["HOME"], str(self.fake_home))
+            for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "GEMINI_HOME"):
+                self.assertIsNone(child_env[key])
 
 
 if __name__ == "__main__":
