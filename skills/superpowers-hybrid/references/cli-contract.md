@@ -25,7 +25,11 @@ delegate-cli \
 Notes:
 - `--effort` is optional; omit if not specified for the selected model.
 - `--add-dir <path>` is repeatable when `workspace-write` needs an extra writable
-  directory.
+  directory. The adapter rejects it in `read-only`.
+- Use distinct files for the prompt, clean response, and raw log. Relative
+  `--cwd`, `--prompt-file`, `--output-file`, and `--log-file` are interpreted
+  from the directory invoking the adapter.
+- `--timeout` takes a finite number of seconds. Use `0` to omit the time limit.
 - No `--resume` flag exists in V1: every external call is independent and relies
   on Superpowers artifacts on disk (`task-N-brief.md`, `task-N-report.md`,
   `review-*.diff`).
@@ -65,14 +69,19 @@ Notes:
 | `completed` (`ok: true`) | `0` | Read `--output-file` (and `task-N-report.md` + git diff for implementation) to independently verify task completion. |
 | `permission_blocked` | `6` | Stop at Gate 3. Report `permission_warnings` and `--log-file`; note that `agy -p` soft-denies tools with exit `0`. |
 | `invalid_output` | `7` | Stop at Gate 3. Do not treat `process_ok: true` as success; inspect `error` and `--log-file`. |
-| `timeout` | `5` | Stop at Gate 3. Child process group was terminated; do not auto-retry. |
+| `timeout` | `5` | Stop at Gate 3. The adapter sent termination to the original child process group and bounded the wait for its output. |
 | `blocked_recursion` | `3` | Stop at Gate 3. Accidental nested delegation was intercepted. |
 | `missing_binary` / `invalid_args` / `failed` | `4` / `2` / `1` | Stop at Gate 3 and report exact `error` and `--log-file`. |
 
 ## Sandbox and Isolation Caveat
 
-- `codex` uses OS-level sandboxing (`-s read-only` / `-s workspace-write`).
+- `codex` applies OS-level sandboxing to model-generated commands
+  (`-s read-only` / `-s workspace-write`). Confirm any other tool permissions
+  and protected paths separately before advertising the route's access.
 - `agy` `read-only` uses ephemeral `--settings` denying `write_file(*)`,
   `command(*)`, and `mcp(*)` alongside `--sandbox` and `--disable-slash-commands`
   (never relying on `--mode plan`). Treat this as policy-layer enforcement to be
   verified with disposable smoke tests, not as an OS read-only mount.
+- Timeout cleanup covers members of the original process group. Descendants that
+  move into another group or session can survive and their remaining output may
+  be unavailable after the bounded wait.

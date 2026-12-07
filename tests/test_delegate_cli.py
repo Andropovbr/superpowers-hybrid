@@ -386,6 +386,159 @@ print(json.dumps({"status": "SUCCESS", "response": "hello from stub"}))
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["status"], "completed")
 
+    def _run_cli(self, harness, stub, overrides=None, *, cwd=None):
+        argv = self._base_argv(harness)
+        for flag, value in (overrides or {}).items():
+            argv[argv.index(flag) + 1] = str(value)
+        env = os.environ.copy()
+        env.pop("SUPERPOWERS_HYBRID_DEPTH", None)
+        env[f"SUPERPOWERS_HYBRID_{harness.upper()}_BIN"] = str(stub)
+        return subprocess.run(
+            [str(DELEGATE_CLI_PATH), *argv], cwd=cwd, env=env,
+            capture_output=True, text=True, timeout=8,
+        )
+
+    def test_agy_auto_denied_notice_and_json_error_trigger_gate_three(self):
+        notice = "the 3 tool(s) required approval that headless mode cannot prompt for, so they were auto-denied."
+        for stderr, error in ((notice, None), ("", {"code": "PERMISSION_DENIED"})):
+            with self.subTest(stderr=stderr, error=error):
+                payload = {"status": "SUCCESS", "response": "partial", "error": error}
+                stub = self._make_stub(
+                    "agy_denied",
+                    f"import json, sys\nprint(json.dumps({payload!r}))\nprint({stderr!r}, file=sys.stderr)",
+                )
+                proc = self._run_cli("agy", stub)
+                result = json.loads(proc.stdout)
+                self.assertEqual(proc.returncode, 6)
+                self.assertEqual(result["status"], "permission_blocked")
+                self.assertTrue(result["process_ok"])
+                self.assertFalse(result["agent_response_ok"])
+                self.assertTrue(result["permission_warnings"])
+
+    def _codex_stub(self, stdout):
+        return self._make_stub("codex_events", f"""
+import sys
+from pathlib import Path
+Path(sys.argv[sys.argv.index("-o") + 1]).write_text("last message")
+print({stdout!r})
+""")
+
+    def test_codex_declined_command_triggers_gate_three(self):
+        denial = {"type": "item.completed", "item": {
+            "id": "item_0", "type": "command_execution", "command": "test command",
+            "status": "declined", "aggregated_output": "", "exit_code": None,
+        }}
+        proc = self._run_cli(
+            "codex", self._codex_stub(json.dumps(denial) + '\n{"type":"turn.completed"}'),
+        )
+        result = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, 6)
+        self.assertTrue(result["process_ok"])
+        self.assertFalse(result["agent_response_ok"])
+        self.assertTrue(result["permission_warnings"])
+
+    def test_codex_requires_valid_jsonl_and_completed_turn(self):
+        for stdout in ('{"type":"thread.started"}', 'not JSONL\n{"type":"turn.completed"}'):
+            with self.subTest(stdout=stdout):
+                proc = self._run_cli("codex", self._codex_stub(stdout))
+                result = json.loads(proc.stdout)
+                self.assertEqual(proc.returncode, 7)
+                self.assertEqual(result["status"], "invalid_output")
+                self.assertTrue(result["process_ok"])
+                self.assertFalse(result["agent_response_ok"])
+
+    def test_timeout_kills_descendant_that_ignores_term_and_closes_pipes(self):
+        ready = self.root / "ready"
+        marker = self.root / "late"
+        child = f"""
+import signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path({str(ready)!r}).touch()
+time.sleep(0.9)
+Path({str(marker)!r}).touch()
+"""
+        stub = self._make_stub("agy_background", f"""
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", {child!r}],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(10)
+""")
+        proc = self._run_cli("agy", stub, {"--timeout": "0.4"})
+        self.assertEqual(proc.returncode, 5)
+        self.assertTrue(ready.exists())
+        time.sleep(0.95)
+        self.assertFalse(marker.exists(), "descendant ran after the timeout")
+
+    def test_rejects_aliased_artifacts_before_touching_prompt_or_log(self):
+        stub = self._make_stub("agy_alias", 'print(\'{"status":"SUCCESS","response":"clean answer"}\')')
+        original = self.prompt_file.read_text()
+        log_alias = self.root / "log-alias"
+        log_alias.symlink_to(self.prompt_file)
+        for output, log in (
+            (self.prompt_file, self.log_file),
+            (self.output_file, log_alias),
+            (self.output_file, self.output_file),
+        ):
+            with self.subTest(output=output, log=log):
+                proc = self._run_cli("agy", stub, {"--output-file": output, "--log-file": log})
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(json.loads(proc.stdout)["status"], "invalid_args")
+                self.assertEqual(self.prompt_file.read_text(), original)
+                self.assertFalse(self.output_file.exists())
+                self.assertFalse(self.log_file.exists())
+
+    def test_codex_resolves_relative_worker_and_output_paths_once(self):
+        stub = self._make_stub("codex_paths", """
+import os, sys
+from pathlib import Path
+assert Path(sys.argv[sys.argv.index("-C") + 1]).resolve(strict=True) == Path.cwd()
+Path(sys.argv[sys.argv.index("-o") + 1]).write_text("in the caller's output directory")
+print('{"type":"turn.completed"}')
+""")
+        overrides = {"--cwd": "work", "--output-file": "out/response.md"}
+        proc = self._run_cli("codex", stub, overrides, cwd=self.root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["agent_response_ok"])
+        self.assertEqual(self.output_file.read_text(), "in the caller's output directory")
+        self.assertFalse((self.work_dir / "out").exists())
+
+    def test_invalid_inputs_report_json_without_launching_worker(self):
+        launched = self.root / "launched"
+        stub = self._make_stub("agy_launch_marker", f"from pathlib import Path\nPath({str(launched)!r}).touch()")
+        bad_prompt = self.root / "bad-prompt"
+        bad_prompt.write_bytes(b"\xff")
+        for flag, value in (
+            ("--prompt-file", bad_prompt),
+            ("--timeout", "inf"),
+            ("--timeout", "nan"),
+            ("--log-file", self.work_dir),
+        ):
+            with self.subTest(flag=flag, value=value):
+                proc = self._run_cli("agy", stub, {flag: value})
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertFalse(json.loads(proc.stdout)["process_ok"])
+                self.assertFalse(launched.exists())
+
+    def test_launch_error_still_prints_json(self):
+        stub = self.root / "unlaunchable"
+        stub.write_text("#!/nonexistent/worker-interpreter\n")
+        stub.chmod(0o700)
+        proc = self._run_cli("agy", stub)
+        result = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["process_ok"])
+        self.assertIn("launch", result["error"])
+
+    def test_read_only_rejects_add_dir_for_both_harnesses(self):
+        for harness in ("codex", "agy"):
+            with self.subTest(harness=harness):
+                argv = [*self._base_argv(harness), "--add-dir", str(self.root)]
+                code, result = self.mod.run_delegation(argv, env={"PATH": ""})
+                self.assertEqual(code, 2)
+                self.assertEqual(result["status"], "invalid_args")
+
 
 if __name__ == "__main__":
     unittest.main()
