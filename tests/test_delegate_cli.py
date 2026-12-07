@@ -450,6 +450,70 @@ sys.stderr.write({stderr!r})
                 self.assertEqual(result["ok"], exit_code == 0)
                 self.assertEqual(result["permission_warnings"], warnings)
 
+    def test_codex_real_review_log_does_not_classify_successful_file_reads_as_denials(self):
+        fixture = REPO_ROOT / "tests" / "fixtures" / "codex-review-read-only.raw.log"
+        raw = fixture.read_text(encoding="utf-8")
+        stdout = raw.split("=== STDOUT ===\n", 1)[1].split("\n=== STDERR ===\n", 1)[0]
+        stub = self._codex_stub(stdout, response=(
+            "Any further review requires approval. Run the final offline suite and "
+            "check whether permissions were denied."
+        ))
+
+        proc = self._run_cli("codex", stub)
+        result = json.loads(proc.stdout)
+
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(result["agent_response_ok"])
+        self.assertEqual(result["permission_warnings"], [])
+        self.assertEqual(
+            self.output_file.read_text(encoding="utf-8"),
+            "Any further review requires approval. Run the final offline suite and "
+            "check whether permissions were denied.",
+        )
+
+    def test_codex_successful_command_output_with_permission_language_is_not_diagnostic(self):
+        output = (
+            "Any further review requires approval.\n"
+            "The example says permissions denied and tool write denied.\n"
+            "A patch rejected: writing is blocked by read-only sandbox is quoted here."
+        )
+        completed = {"type": "item.completed", "item": {
+            "id": "item_1", "type": "command_execution",
+            "command": "cat policy.txt", "status": "completed",
+            "aggregated_output": output, "exit_code": 0,
+        }}
+        proc = self._run_cli(
+            "codex",
+            self._codex_stub(json.dumps(completed) + '\n{"type":"turn.completed"}', response=output),
+        )
+        result = json.loads(proc.stdout)
+
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["permission_warnings"], [])
+
+    def test_codex_structured_permission_denial_and_native_diagnostic_still_block(self):
+        denied_event = {"type": "error", "message": "tool write denied by policy"}
+        proc = self._run_cli(
+            "codex",
+            self._codex_stub(json.dumps(denied_event) + '\n{"type":"turn.completed"}'),
+        )
+        result = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, 6)
+        self.assertEqual(result["status"], "permission_blocked")
+        self.assertTrue(result["permission_warnings"])
+
+        diagnostic = "patch rejected: writing is blocked by read-only sandbox"
+        proc = self._run_cli(
+            "codex",
+            self._codex_stub('{"type":"turn.completed"}', stderr=diagnostic + "\n"),
+        )
+        result = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, 6)
+        self.assertEqual(result["status"], "permission_blocked")
+        self.assertEqual(result["permission_warnings"], [diagnostic])
+
     def test_codex_declined_command_triggers_gate_three(self):
         denial = {"type": "item.completed", "item": {
             "id": "item_0", "type": "command_execution", "command": "test command",

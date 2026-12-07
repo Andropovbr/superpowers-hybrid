@@ -291,11 +291,13 @@ def parse_codex_output(
             if kind in ("command_execution", "file_change", "mcp_tool_call"):
                 if item.get("status") == "declined":
                     warnings.append(f"Codex declined {kind} ({item.get('id', 'unknown item')}).")
-                for key in ("aggregated_output", "error"):
-                    message = str(item.get(key, ""))
+                # `aggregated_output` is tool stdout and may contain arbitrary
+                # file contents or model-provided text. Only the structured
+                # operation error field is a CLI diagnostic source here.
+                error = item.get("error")
+                if error is not None:
+                    message = error if isinstance(error, str) else json.dumps(error)
                     warnings.extend(detect_permission_warnings(message))
-                    if item.get("status") == "failed" and "read-only file system" in message.lower():
-                        warnings.append(f"Codex {kind} failed on a read-only filesystem.")
 
     if warnings:
         return (
