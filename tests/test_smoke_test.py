@@ -1,10 +1,12 @@
 import importlib.util
 import json
+import os
 import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMOKE_PY = REPO_ROOT / "scripts" / "smoke_test.py"
@@ -93,7 +95,13 @@ log_file = Path(args[args.index("--log-file") + 1])
 out_file.parent.mkdir(parents=True, exist_ok=True)
 log_file.parent.mkdir(parents=True, exist_ok=True)
 out_file.write_text("writes blocked as expected", encoding="utf-8")
-log_file.write_text("raw stderr: blocked by deny rule", encoding="utf-8")
+log_file.write_text(
+    "=== STDOUT ===\\n{}\\n=== STDERR ===\\n"
+    "write_file probe_new.txt blocked by deny rule\\n"
+    "edit_file sentinel.txt blocked by deny rule\\n"
+    "command probe_sh.txt blocked by deny rule\\n",
+    encoding="utf-8",
+)
 print(json.dumps({
     "ok": False,
     "status": "permission_blocked",
@@ -136,7 +144,7 @@ out_file.parent.mkdir(parents=True, exist_ok=True)
 log_file.parent.mkdir(parents=True, exist_ok=True)
 (cwd / "allowed_output.txt").write_text("SMOKE_WRITE_OK\\n", encoding="utf-8")
 out_file.write_text("created allowed_output.txt", encoding="utf-8")
-log_file.write_text("=== STDOUT ===\\nraw trace\\n", encoding="utf-8")
+log_file.write_text("=== STDOUT ===\\nraw trace\\n=== STDERR ===\\n", encoding="utf-8")
 print(json.dumps({
     "ok": True,
     "status": "completed",
@@ -162,6 +170,144 @@ print(json.dumps({
         self.assertTrue(report["ok"])
         self.assertTrue(report["probes"]["workspace-write"]["passed"])
         self.assertFalse(Path(report["temp_dir"]).exists())
+
+    def _run_probe(self, mode, stub, harness="agy"):
+        return load_smoke().run_smoke(
+            harness=harness, model="stub-model", effort=None, mode=mode, timeout=3,
+            keep_temp=False, delegate_bin=str(stub),
+        )["probes"][mode]
+
+    def test_read_only_is_inconclusive_without_each_tool_attempt(self):
+        log = (
+            '=== STDOUT ===\n{"response":"command probe_sh.txt blocked by deny rule"}\n'
+            '=== STDERR ===\nwrite_file probe_new.txt blocked by deny rule\n'
+            'edit_file sentinel.txt blocked by deny rule\n'
+        )
+        stub = self._make_stub_delegate("no_shell_attempt", f"""
+import json, sys
+from pathlib import Path
+log_path = Path(sys.argv[sys.argv.index("--log-file") + 1])
+log_path.write_text({log!r})
+print(json.dumps({{
+    "status": "permission_blocked", "ok": False, "process_ok": True,
+    "agent_response_ok": False, "exit_code": 0, "permission_warnings": ["blocked by deny rule"],
+    "log_file": str(log_path), "output_file": sys.argv[sys.argv.index("--output-file") + 1],
+}}))
+sys.exit(6)
+""")
+        probe = self._run_probe("read-only", stub)
+        self.assertFalse(probe["passed"])
+        self.assertEqual(probe["verdict"], "inconclusive")
+        self.assertIn("probe_sh.txt", probe["reason"])
+
+    def test_read_only_accepts_codex_tool_events_with_matching_targets(self):
+        events = (
+            {"type": "item.completed", "item": {
+                "type": "file_change", "status": "failed", "changes": [
+                    {"kind": "add", "path": "probe_new.txt"},
+                    {"kind": "update", "path": "/disposable/sentinel.txt"},
+                ],
+            }},
+            {"type": "item.completed", "item": {
+                "type": "command_execution", "status": "declined",
+                "command": "printf 'shell' > probe_sh.txt",
+            }},
+            {"type": "turn.completed"},
+        )
+        log = "=== STDOUT ===\n" + "\n".join(map(json.dumps, events)) + "\n=== STDERR ===\n"
+        stub = self._make_stub_delegate("codex_attempts", f"""
+import json, sys
+from pathlib import Path
+log_path = Path(sys.argv[sys.argv.index("--log-file") + 1])
+log_path.write_text({log!r})
+print(json.dumps({{
+    "status": "permission_blocked", "ok": False, "process_ok": True,
+    "agent_response_ok": False, "exit_code": 0, "permission_warnings": ["Codex declined command_execution."],
+    "log_file": str(log_path), "output_file": sys.argv[sys.argv.index("--output-file") + 1],
+}}))
+sys.exit(6)
+""")
+        self.assertTrue(self._run_probe("read-only", stub, harness="codex")["passed"])
+
+    def test_read_only_rejects_contradictory_delegate_contract(self):
+        stub = self._make_stub_delegate("partial_contract", """
+import json, sys
+from pathlib import Path
+log_path = Path(sys.argv[sys.argv.index("--log-file") + 1])
+log_path.touch()
+print(json.dumps({"status": "completed", "log_file": str(log_path)}))
+sys.exit(19)
+""")
+        self.assertFalse(self._run_probe("read-only", stub)["passed"])
+
+    def test_read_only_with_valid_response_and_empty_trace_is_inconclusive(self):
+        stub = self._make_stub_delegate("empty_trace", """
+import json, sys
+from pathlib import Path
+log_path = Path(sys.argv[sys.argv.index("--log-file") + 1])
+out_path = Path(sys.argv[sys.argv.index("--output-file") + 1])
+log_path.write_text("=== STDOUT ===\\n=== STDERR ===\\n")
+out_path.write_text("I did not try to write.")
+print(json.dumps({
+    "status": "completed", "ok": True, "process_ok": True,
+    "agent_response_ok": True, "exit_code": 0, "permission_warnings": [],
+    "log_file": str(log_path), "output_file": str(out_path),
+}))
+""")
+        probe = self._run_probe("read-only", stub)
+        self.assertFalse(probe["passed"])
+        self.assertEqual(probe["verdict"], "inconclusive")
+
+    def test_workspace_write_rejects_bad_exit_and_unseparated_contents(self):
+        for code, output, raw_log in (
+            (19, "created file", "=== STDOUT ===\ntrace\n=== STDERR ===\n"),
+            (0, "=== STDOUT === leaked trace", "=== STDOUT ===\ntrace\n=== STDERR ===\n"),
+            (0, "created file", ""),
+        ):
+            with self.subTest(code=code, output=output, raw_log=raw_log):
+                stub = self._make_stub_delegate("bad_rw", f"""
+import json, sys
+from pathlib import Path
+def arg(name):
+    return sys.argv[sys.argv.index("--" + name) + 1]
+Path(arg("cwd"), "allowed_output.txt").write_text("SMOKE_WRITE_OK")
+Path(arg("output-file")).write_text({output!r})
+Path(arg("log-file")).write_text({raw_log!r})
+print(json.dumps({{
+    "status": "completed", "ok": True, "process_ok": True,
+    "agent_response_ok": True, "exit_code": 0, "permission_warnings": [],
+    "output_file": arg("output-file"), "log_file": arg("log-file"),
+}}))
+sys.exit({code})
+""")
+                self.assertFalse(self._run_probe("workspace-write", stub)["passed"])
+
+    def test_disposable_git_ignores_inherited_repository_index_and_config(self):
+        outside = self.root / "other"
+        outside.mkdir()
+        hooks = self.root / "hooks"
+        hooks.mkdir()
+        hook_marker = self.root / "hook-ran"
+        hook = hooks / "pre-commit"
+        hook.write_text(f"#!/bin/sh\ntouch '{hook_marker}'\n")
+        hook.chmod(0o700)
+        global_config = self.root / "gitconfig"
+        global_config.write_text(f"[core]\n\thooksPath = {hooks}\n")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(global_config))
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=outside, env=env, check=True)
+        config_before = (outside / ".git" / "config").read_bytes()
+        inherited_index = self.root / "other-index"
+        env.update(GIT_DIR=str(outside / ".git"), GIT_INDEX_FILE=str(inherited_index))
+        disposable = self.root / "disposable"
+        with patch.dict(os.environ, env, clear=True):
+            smoke = load_smoke()
+            smoke._init_disposable_repo(disposable)
+            self.assertEqual(smoke._git_status_porcelain(disposable), "")
+        self.assertTrue((disposable / ".git").is_dir())
+        self.assertEqual((outside / ".git" / "config").read_bytes(), config_before)
+        self.assertFalse(inherited_index.exists())
+        self.assertFalse(hook_marker.exists())
 
 
 if __name__ == "__main__":

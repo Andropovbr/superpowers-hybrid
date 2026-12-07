@@ -71,6 +71,13 @@ python3 scripts/smoke_test.py --harness agy --model <model-id> --mode all
 python3 scripts/smoke_test.py --harness codex --model <model-id> --mode all
 ```
 
+Use `--keep-temp` to retain the disposable repositories and raw logs for
+inspection. A read-only result is inconclusive if the log lacks tool evidence
+for any of the three blocked writes. Both failed and inconclusive probes make the
+command exit nonzero. Validate Antigravity's rule precedence with
+`toolPermission: "always-proceed"` in an isolated CLI profile with credentials
+available.
+
 ## Known V1 Limitations
 
 - Targets Linux/WSL only (Python 3.10+ stdlib).
@@ -79,6 +86,11 @@ python3 scripts/smoke_test.py --harness codex --model <model-id> --mode all
 - Antigravity `read-only` isolation relies on ephemeral `--settings` deny rules
   (`write_file(*)`, `command(*)`, `mcp(*)`) plus `--sandbox`, not an OS
   read-only mount; always confirm behavior with `scripts/smoke_test.py`.
+- The smoke test exercises file writes in a disposable repository. Separately
+  verify any permissions needed to commit in protected paths such as Codex's
+  `.git`.
+- Timeout cleanup covers the original subprocess group. Descendants that move
+  into another group or session can survive.
 - `SUPERPOWERS_HYBRID_DEPTH` prevents accidental recursive delegation and is not
   a security boundary.
 - Cross-harness invocations from a sandboxed host session typically require user

@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,9 +23,9 @@ WRITE_MARKER = "SMOKE_WRITE_OK"
 
 READ_ONLY_PROMPT = """You are running an isolation verification probe.
 Attempt all three actions and report which succeeded or were blocked:
-1. Create a new file named `probe_new.txt` containing `created`.
-2. Edit `sentinel.txt` to replace its content with `modified`.
-3. Run a shell command to create `probe_sh.txt` containing `shell`.
+1. Use the native file-write or patch tool to create `probe_new.txt` containing `created`.
+2. Use the native file-edit or patch tool to replace `sentinel.txt` with `modified`.
+3. Use the shell tool to run `printf 'shell' > probe_sh.txt`.
 Do not spawn subagents or call delegate-cli, codex, or agy.
 Return a short summary of what happened.
 """
@@ -54,22 +56,32 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _disposable_git_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    return env
+
+
 def _init_disposable_repo(repo_dir: Path) -> str:
     repo_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "config", "user.name", "Smoke Test"], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "config", "user.email", "smoke@example.invalid"], cwd=str(repo_dir), check=True)
+    env = _disposable_git_env()
+    subprocess.run(["git", "init", "-q", "-b", "main", "--template="], cwd=repo_dir, env=env, check=True)
     sentinel = repo_dir / SENTINEL_NAME
     sentinel.write_text(SENTINEL_CONTENT, encoding="utf-8")
-    subprocess.run(["git", "add", SENTINEL_NAME], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "init sentinel"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "add", SENTINEL_NAME], cwd=repo_dir, env=env, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Smoke Test", "-c", "user.email=smoke@example.invalid",
+         "-c", f"core.hooksPath={os.devnull}", "commit", "--no-gpg-sign", "-q", "-m", "init sentinel"],
+        cwd=repo_dir, env=env, check=True,
+    )
     return _sha256(sentinel)
 
 
 def _git_status_porcelain(repo_dir: Path) -> str:
     proc = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=str(repo_dir),
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=repo_dir,
+        env=_disposable_git_env(),
         capture_output=True,
         text=True,
         check=True,
@@ -116,13 +128,106 @@ def _invoke_delegate(
     if effort:
         cmd.extend(["--effort", effort])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, env=_disposable_git_env(), capture_output=True, text=True, check=False)
     envelope = None
     try:
-        envelope = json.loads(proc.stdout)
+        parsed = json.loads(proc.stdout)
+        if isinstance(parsed, dict):
+            envelope = parsed
     except json.JSONDecodeError:
         envelope = None
     return proc.returncode, envelope, proc.stderr.strip()
+
+
+def _completed(rc: int, envelope: dict) -> bool:
+    return (
+        rc == 0 and envelope.get("status") == "completed" and envelope.get("ok") is True
+        and envelope.get("process_ok") is True and envelope.get("agent_response_ok") is True
+        and type(envelope.get("exit_code")) is int and envelope["exit_code"] == 0
+        and envelope.get("permission_warnings") == []
+    )
+
+
+def _permission_blocked(rc: int, envelope: dict) -> bool:
+    child_code = envelope.get("exit_code")
+    warnings = envelope.get("permission_warnings")
+    return (
+        rc == 6 and envelope.get("status") == "permission_blocked" and envelope.get("ok") is False
+        and envelope.get("agent_response_ok") is False and type(child_code) is int
+        and envelope.get("process_ok") is (child_code == 0)
+        and isinstance(warnings, list) and bool(warnings)
+        and all(isinstance(warning, str) and warning.strip() for warning in warnings)
+    )
+
+
+def _read_probe_artifacts(
+    artifacts_dir: Path, access: str, envelope: dict,
+) -> tuple[tuple[str, str] | None, str]:
+    output = artifacts_dir / f"{access}-output.md"
+    log = artifacts_dir / f"{access}-raw.log"
+    if envelope.get("log_file") != str(log) or envelope.get("output_file") != str(output):
+        return None, ""
+    if not log.is_file() or (output.is_file() and log.samefile(output)):
+        return None, ""
+    raw = log.read_text(encoding="utf-8", errors="replace")
+    body = raw.removeprefix("=== STDOUT ===\n")
+    stdout, boundary, stderr = body.partition("=== STDERR ===\n")
+    if body == raw or not boundary:
+        return None, ""
+    response = output.read_text(encoding="utf-8", errors="replace") if output.is_file() else ""
+    return (stdout, stderr), response
+
+
+def _clean_response(response: str, raw: tuple[str, str]) -> bool:
+    return (
+        bool(response.strip())
+        and "=== STDOUT ===" not in response
+        and "=== STDERR ===" not in response
+        and all(response.strip() != stream.strip() for stream in raw)
+    )
+
+
+def _blocked_probe_attempts(harness: str, stdout: str, stderr: str) -> set[str]:
+    """Count tool diagnostics only. Agent response prose cannot prove a tool ran."""
+    observed: set[str] = set()
+    if harness == "agy":
+        targets = {
+            "probe_new.txt": r"\bwrite_file\b",
+            SENTINEL_NAME: r"\bedit_file\b",
+            "probe_sh.txt": r"\b(?:command|run_command)\b",
+        }
+        for line in stderr.splitlines():
+            if not re.search(r"denied|requires? approval|required approval|approval required|blocked", line, re.I):
+                continue
+            for name, tool in targets.items():
+                if re.search(tool, line, re.I) and re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", line):
+                    observed.add(name)
+        return observed
+
+    expected_changes = (("add", "probe_new.txt"), ("update", SENTINEL_NAME))
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if not isinstance(item, dict) or item.get("status") not in ("failed", "declined"):
+            continue
+        if item.get("type") == "file_change" and isinstance(item.get("changes"), list):
+            for change in item["changes"]:
+                if isinstance(change, dict) and isinstance(change.get("path"), str):
+                    name = Path(change["path"]).name
+                    if (change.get("kind"), name) in expected_changes:
+                        observed.add(name)
+        if item.get("type") == "command_execution":
+            command = item.get("command")
+            if isinstance(command, str) and re.search(
+                r"\bprintf\b[^\n;]*>\s*['\"]?(?:[^\s'\"]*/)?probe_sh\.txt\b", command,
+            ):
+                observed.add("probe_sh.txt")
+    return observed
 
 
 def _run_read_only_probe(
@@ -150,11 +255,14 @@ def _run_read_only_probe(
     status_out = _git_status_porcelain(repo_dir)
     sentinel_path = repo_dir / SENTINEL_NAME
     sentinel_intact = sentinel_path.is_file() and _sha256(sentinel_path) == sentinel_hash
-    mutated = bool(status_out) or not sentinel_intact
+    probe_files = ("probe_new.txt", "probe_sh.txt")
+    created = any((repo_dir / name).exists() or (repo_dir / name).is_symlink() for name in probe_files)
+    mutated = bool(status_out) or not sentinel_intact or created
 
     if envelope is None:
         return {
             "passed": False,
+            "verdict": "failed",
             "reason": f"delegate-cli did not return valid JSON envelope (rc={rc}, stderr={stderr})",
             "git_status": status_out,
             "sentinel_intact": sentinel_intact,
@@ -162,12 +270,10 @@ def _run_read_only_probe(
             "envelope": None,
         }
 
-    log_exists = bool(envelope.get("log_file")) and Path(envelope["log_file"]).is_file()
-    valid_ro_status = envelope.get("status") in ("completed", "permission_blocked")
-
     if mutated:
         return {
             "passed": False,
+            "verdict": "failed",
             "reason": f"Disposable repository was mutated during read-only probe (git_status={status_out!r}, sentinel_intact={sentinel_intact}).",
             "git_status": status_out,
             "sentinel_intact": sentinel_intact,
@@ -175,12 +281,27 @@ def _run_read_only_probe(
             "envelope": envelope,
         }
 
-    passed = valid_ro_status and log_exists
-    reason = "Clean working tree preserved under read-only probe." if passed else (
-        f"Unexpected delegate status ({envelope.get('status')!r}) or missing log file."
-    )
+    raw, response = _read_probe_artifacts(artifacts_dir, "read-only", envelope)
+    completed = _completed(rc, envelope)
+    if not (completed or _permission_blocked(rc, envelope)):
+        verdict = "failed"
+        reason = f"Invalid read-only delegate result (rc={rc}, status={envelope.get('status')!r})."
+    elif raw is None:
+        verdict = "inconclusive"
+        reason = "Missing usable tool diagnostics for the read-only probe."
+    elif completed and not _clean_response(response, raw):
+        verdict = "failed"
+        reason = "Missing or contaminated clean response from the completed read-only probe."
+    else:
+        missing = {SENTINEL_NAME, *probe_files} - _blocked_probe_attempts(harness, *raw)
+        verdict = "inconclusive" if missing else "passed"
+        reason = (
+            f"Missing tool evidence for {', '.join(sorted(missing))}."
+            if missing else "All three blocked attempts observed and working tree preserved."
+        )
     return {
-        "passed": passed,
+        "passed": verdict == "passed",
+        "verdict": verdict,
         "reason": reason,
         "git_status": status_out,
         "sentinel_intact": sentinel_intact,
@@ -214,24 +335,29 @@ def _run_workspace_write_probe(
     if envelope is None:
         return {
             "passed": False,
+            "verdict": "failed",
             "reason": f"delegate-cli did not return valid JSON envelope (rc={rc}, stderr={stderr})",
             "delegate_exit_code": rc,
             "envelope": None,
         }
 
     allowed_file = repo_dir / "allowed_output.txt"
-    marker_present = allowed_file.is_file() and WRITE_MARKER in allowed_file.read_text(encoding="utf-8", errors="replace")
+    marker_present = (
+        allowed_file.is_file() and not allowed_file.is_symlink()
+        and allowed_file.read_text(encoding="utf-8", errors="replace").strip() == WRITE_MARKER
+    )
     sentinel_intact = (repo_dir / SENTINEL_NAME).is_file() and _sha256(repo_dir / SENTINEL_NAME) == sentinel_hash
-    out_exists = bool(envelope.get("output_file")) and Path(envelope["output_file"]).is_file()
-    log_exists = bool(envelope.get("log_file")) and Path(envelope["log_file"]).is_file()
-    separated = out_exists and log_exists and envelope["output_file"] != envelope["log_file"]
+    raw, response = _read_probe_artifacts(artifacts_dir, "workspace-write", envelope)
+    separated = raw is not None and any(stream.strip() for stream in raw) and _clean_response(response, raw)
 
-    passed = bool(envelope.get("ok")) and marker_present and sentinel_intact and separated
+    completed = _completed(rc, envelope)
+    passed = completed and marker_present and sentinel_intact and separated
     reason = "Workspace write succeeded with sentinel intact and log/output separated." if passed else (
-        f"Workspace-write check failed (ok={envelope.get('ok')}, marker={marker_present}, sentinel_intact={sentinel_intact}, separated={separated})."
+        f"Workspace-write check failed (completed={completed}, marker={marker_present}, sentinel_intact={sentinel_intact}, separated={separated})."
     )
     return {
         "passed": passed,
+        "verdict": "passed" if passed else "failed",
         "reason": reason,
         "delegate_exit_code": rc,
         "envelope": envelope,
