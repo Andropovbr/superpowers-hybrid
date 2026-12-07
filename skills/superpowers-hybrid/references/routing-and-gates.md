@@ -21,7 +21,7 @@ Confirm one mode at Gate 1 (configurable per session):
 
 | Mode | When independent review runs | `review-package` range |
 | :--- | :--- | :--- |
-| `per-task` | After verifying each implementation, before recording task completion | `TASK_BASE..HEAD` |
+| `per-task` | After the controller commits each verified implementation, before recording task completion | `TASK_BASE..HEAD` |
 | `per-group` | After each agreed group of tasks (e.g., Tasks 1–2, Tasks 3–4) | `GROUP_BASE..HEAD` |
 | `final-only` | Once after all planned tasks complete | `MERGE_BASE..HEAD` |
 
@@ -30,11 +30,11 @@ Superpowers' `task-reviewer-prompt.md` or `code-reviewer.md` plus the generated
 `review-package` diff file. The approved frequency takes precedence over the
 original per-task and final review schedule while hybrid mode is active.
 
-- In `per-task`, record canonical completion after implementation verification
-  and human resolution of any review findings for that task.
+- In `per-task`, record canonical completion after the controller commits the
+  verified implementation and the human resolves any review findings for that task.
 - In `per-group` and `final-only`, record canonical task completion after
-  implementation verification. At the approved review boundary, review the full
-  range and apply Gate 2 before proceeding past that boundary.
+  the controller commits the verified implementation. At the approved review
+  boundary, review the full range and apply Gate 2 before proceeding past it.
 - Keep the review boundary and its pending or resolved state in
   `hybrid-session.md` so resumption neither skips a due review nor repeats a
   resolved one. Use canonical `Task <N>: complete (...)` lines for verified work.
@@ -93,10 +93,29 @@ completion. Evaluate three distinct layers:
 2. **Valid agent response (`agent_response_ok`):** checked by `delegate-cli`
    (valid structured envelope/JSONL, non-empty response, zero permission
    soft-denials).
-3. **Effective task completion:** checked by **you (the controller)** by
-   verifying `task-N-report.md`, actual `git status` / `git diff` / commits in
-   the worktree, and concrete test evidence before recording `Task <N>: complete`
-   in `<workspace>/progress.md`.
+3. **Effective task completion:** checked by the controller through the
+   implementation handoff below and any review required by the approved
+   frequency before recording `Task <N>: complete` in `progress.md`.
+
+### Controller Git handoff
+
+1. Establish the Superpowers worktree and record its current `HEAD` as `BASE`
+   before dispatch (or as `FIX_BASE` before an approved fix). Save the scope,
+   worktree, base and expected report path in `hybrid-session.md`.
+2. Pass the existing task brief and report path. In each delegated implementation
+   or fix prompt, explicitly assign plan and template Git writes to the
+   controller. The implementer edits files, runs the required tests, and reports
+   status, files changed and test evidence in `task-N-report.md`. Replace the
+   template's commit-SHA field with changed files. Tell the implementer to leave
+   the changes in the worktree without staging or committing them.
+3. The controller checks the report, actual diff including new files, and test
+   evidence. If verification fails or the controller cannot perform the required
+   Git operations with its existing permissions, stop at Gate 3.
+4. The controller stages only the verified task changes, commits them, and
+   records the resulting `HEAD` in the handoff. Use the existing
+   `review-package` on the committed range at the scheduled boundary. The script
+   rejects empty ranges and cannot include uncommitted changes. In a follow-up
+   review approved by the human, use the controller's committed `FIX_BASE..HEAD`.
 
 ## 5. Resumption Protocol
 
@@ -105,9 +124,14 @@ When resuming a plan in either Codex or Antigravity:
 2. Read `<workspace>/progress.md` and `git log` to identify already completed
    tasks (`Task <N>: complete ...`) — never redo them.
 3. Read `<workspace>/hybrid-session.md` if present to restore the approved
-   routing table, `review_frequency`, review boundaries, and open gates.
+   routing, review boundaries, open gates, and any implementation handoff.
 4. If a `Gate 3 Pause` is open, surface the saved diagnostic and wait for
    explicit human authorization before choosing a next task or re-dispatching.
    A request to resume the plan alone does not authorize retrying a blocked move.
-5. If `Pending Review Triage` is open, resume directly at Gate 2. Otherwise,
+5. Reconcile any recorded handoff against the report, worktree, and Git
+   history. If the verified changes are still uncommitted, finish the controller
+   handoff. If the controller's commit is already present, use its range for
+   the remaining review or ledger step. Pause for human direction if the work
+   or commit cannot be attributed to the recorded scope.
+6. If `Pending Review Triage` is open, resume directly at Gate 2. Otherwise,
    check for a due review boundary before selecting the next task.

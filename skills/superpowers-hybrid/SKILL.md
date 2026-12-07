@@ -46,6 +46,10 @@ this skill is active you **MUST override**:
   at Gate 1 and the ledger rules in [routing-and-gates.md](references/routing-and-gates.md).
 - Automatic `Model Selection` whenever the user supplies or approves an explicit
   routing table.
+- The delegated implementer template's commit step and commit-SHA report field.
+  The controller owns Git writes for implementation and approved fixes. Apply the
+  handoff in [routing-and-gates.md](references/routing-and-gates.md) to both
+  native and external implementers.
 
 **Hard prohibitions (never violate):**
 - Never run automatic retries, fallback routing, automatic fix-loops, or automatic
@@ -106,8 +110,8 @@ harness, model, effort, verified access mode, and transport (`native` or
   (Line 1 `# SDD ledger — plan: <plan-path>`, completed tasks as
   `Task <N>: complete (...)`, and **never** write `fix round` lines).
 - Store hybrid-only session state (approved routing table, `review_frequency`,
-  pending Gate 2 findings and any Gate 3 pause) in `<workspace>/hybrid-session.md` inside the
-  same Superpowers workspace directory (`.superpowers/sdd/<slug>/`).
+  implementation handoff, pending Gate 2 findings and any Gate 3 pause) in
+  `<workspace>/hybrid-session.md` inside the Superpowers workspace.
 - On resumption, read `<workspace>/progress.md` for completed tasks and
-  `<workspace>/hybrid-session.md` for routing, pending triage, and Gate 3 pauses
-  before choosing the next action.
+  `<workspace>/hybrid-session.md` for routing, any handoff, pending triage, and
+  Gate 3 pauses before choosing the next action.

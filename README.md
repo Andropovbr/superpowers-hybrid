@@ -8,6 +8,11 @@ Superpowers remains completely untouched and continues to own brainstorming,
 planning, git worktrees, TDD, briefs, review packages, verification, and the
 canonical `progress.md` ledger.
 
+In a hybrid run, the controller prepares the worktree and records the base
+commit. Delegated implementers edit, test, and report. The controller verifies
+the changes before staging and committing them. Independent review uses the
+resulting Superpowers commit ranges and artifacts.
+
 ## Architecture Boundary
 
 - **`skills/superpowers-hybrid/`** — Single canonical skill source shared by
@@ -78,6 +83,30 @@ command exit nonzero. Validate Antigravity's rule precedence with
 `toolPermission: "always-proceed"` in an isolated CLI profile with credentials
 available.
 
+### Read-only diagnostics
+
+The standard smoke commands can leave a probe inconclusive even when the
+repository stays clean. In the V1 runs, Codex logged patch denials without
+individual targets and the Antigravity JSON envelope carried only the agent's
+account of the denials. Each operation still needs tool evidence.
+
+For the next authorized disposable test, collect the CLI's native data with
+the same sandbox and approval settings:
+
+- **Codex:** Set `CODEX_ROLLOUT_TRACE_ROOT` to a private directory for the
+  read-only smoke invocation. Preserve the bundle and inspect it with
+  `codex debug trace-reduce <trace-bundle>` using the same executable. The trace
+  records tool inputs and results and can contain prompts and terminal output.
+  [Codex rollout trace documentation](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout-trace/README.md)
+- **Antigravity:** As a separate native diagnostic, use the same headless
+  read-only arguments and ephemeral settings with `--output-format stream-json`.
+  Inspect `init.permission_mode` and the tool `step_update` events for each
+  operation's target and result or error. This stream is outside the adapter's
+  current JSON envelope contract. [Antigravity headless output documentation](https://antigravity.google/docs/cli/headless/#streaming-json)
+
+Treat these traces as supplementary evidence from the disposable run. Any
+operation that still lacks evidence remains inconclusive.
+
 ## Known V1 Limitations
 
 - Targets Linux/WSL only (Python 3.10+ stdlib).
@@ -86,9 +115,8 @@ available.
 - Antigravity `read-only` isolation relies on ephemeral `--settings` deny rules
   (`write_file(*)`, `command(*)`, `mcp(*)`) plus `--sandbox`, not an OS
   read-only mount; always confirm behavior with `scripts/smoke_test.py`.
-- The smoke test exercises file writes in a disposable repository. Separately
-  verify any permissions needed to commit in protected paths such as Codex's
-  `.git`.
+- The smoke test exercises file writes in a disposable repository. Hybrid
+  implementers leave Git metadata writes to the controller.
 - Timeout cleanup covers the original subprocess group. Descendants that move
   into another group or session can survive.
 - `SUPERPOWERS_HYBRID_DEPTH` prevents accidental recursive delegation and is not

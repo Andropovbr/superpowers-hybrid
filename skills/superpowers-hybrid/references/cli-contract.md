@@ -66,7 +66,7 @@ Notes:
 
 | `status` | Exit Code | Controller Action |
 | :--- | :---: | :--- |
-| `completed` (`ok: true`) | `0` | Read `--output-file` (and `task-N-report.md` + git diff for implementation) to independently verify task completion. |
+| `completed` (`ok: true`) | `0` | Read `--output-file`. For implementation, verify the report, worktree diff and tests before the controller stages and commits the changes. |
 | `permission_blocked` | `6` | Stop at Gate 3. Report `permission_warnings` and `--log-file`; note that `agy -p` soft-denies tools with exit `0`. |
 | `invalid_output` | `7` | Stop at Gate 3. Do not treat `process_ok: true` as success; inspect `error` and `--log-file`. |
 | `timeout` | `5` | Stop at Gate 3. The adapter sent termination to the original child process group and bounded the wait for its output. |
