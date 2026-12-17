@@ -1,7 +1,10 @@
+import importlib.machinery
+import importlib.util
 import json
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / "skills" / "superpowers-hybrid"
 SKILL_MD = SKILL_DIR / "SKILL.md"
 OPENAI_YAML = SKILL_DIR / "agents" / "openai.yaml"
+CONTRACT_MD = SKILL_DIR / "references" / "cli-contract.md"
 ROUTING_MD = SKILL_DIR / "references" / "routing-and-gates.md"
 PLUGIN_JSON = REPO_ROOT / "plugin.json"
 
@@ -181,6 +185,63 @@ class SkillValidationTests(unittest.TestCase):
         resume = self._section(ROUTING_MD, "5. Resumption Protocol")
         self.assertIn("`Background Dispatch` still marked `running`", resume)
         self.assertIn("Never dispatch the same scope again", resume)
+
+    def test_quota_fallback_is_the_only_exception_to_the_fallback_ban(self):
+        overrides = self._section(SKILL_MD, "2. Nominal Overrides")
+        self.assertIn("Never run automatic retries, fallback routing", overrides)
+        self.assertIn("only exception", overrides)
+        for term in ("`quota_exhausted`", "`delegate-chain`", "`on_quota`", "approved"):
+            self.assertIn(term, overrides)
+        gate = self._section(ROUTING_MD, "Gate 3")
+        self.assertIn("`delegate-chain`", gate)
+        self.assertIn("never retry, fallback, or escalate", gate)
+        for stop in ("partial_edits", "tree_not_at_base", "unverifiable_tree"):
+            self.assertIn(f"`{stop}`", gate)
+
+    def test_chains_are_approved_at_gate_one_and_default_to_ask(self):
+        section = self._section(ROUTING_MD, "Quota fallback chains")
+        for term in ("`fallback_chains`", "`ask`", "`auto`", "default", "`next_candidate`", "`--base`", "native"):
+            self.assertIn(term, section)
+        gate = self._section(ROUTING_MD, "Gate 1")
+        self.assertIn("`on_quota`", gate)
+        self.assertIn("fallback chain", gate)
+
+    def test_workers_are_forbidden_to_call_every_launcher(self):
+        text = " ".join(SKILL_MD.read_text(encoding="utf-8").split())
+        self.assertEqual(text.count("`delegate-cli`, `delegate-chain`, `codex`, `agy`, or `claude`"), 2)
+
+    def _chain_module(self):
+        loader = importlib.machinery.SourceFileLoader("chain_docs", str(REPO_ROOT / "bin" / "delegate-chain"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("chain_docs", loader))
+        loader.exec_module(module)
+        return module
+
+    def test_contract_documents_every_chain_option_field_and_stop(self):
+        section = self._section(CONTRACT_MD, "`delegate-chain`")
+        source = (REPO_ROOT / "bin" / "delegate-chain").read_text(encoding="utf-8")
+        options = set(re.findall(r'add_argument\(\s*"(--[a-z-]+)"', source))
+        shared = {"--access", "--cwd", "--prompt-file", "--output-file", "--add-dir", "--allow-nested"}
+        self.assertGreater(len(options), 10)
+        for term in options - shared:
+            self.assertIn(term, section)
+        for term in ("attempts", "chain_stop", "next_candidate", "changed_paths", "chain_warnings", "on_quota",
+                     "ask", "chain_exhausted", "partial_edits", "tree_not_at_base", "unverifiable_tree",
+                     "skipped_cooldown", "skipped_exhausted"):
+            self.assertIn(f"`{term}`", section)
+
+    def test_readme_chain_example_is_valid_and_uses_placeholder_models(self):
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        example = next(b for b in re.findall(r"```json\n(.*?)```", readme, re.DOTALL) if "fallback_chains" in b)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(example, encoding="utf-8")
+            config = self._chain_module()._read_config(path)
+        self.assertEqual(set(config["fallback_chains"]), {"brainstorm", "plan", "implement", "review"})
+        self.assertEqual(config["on_quota"], "ask")
+        for chain in config["fallback_chains"].values():
+            self.assertGreater(len(chain), 1)
+            for candidate in chain:
+                self.assertRegex(candidate["model"], r"^<[a-z-]+>$")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,9 @@ resulting Superpowers commit ranges and artifacts.
   automatic retries/fallbacks/escalations. Separates raw logs (`--log-file`) from
   clean output (`--output-file`), cleans up child process groups on timeout, and
   distinguishes `process_ok` from `agent_response_ok`.
+- **`bin/delegate-chain`** — Runs `delegate-cli` along an approved, ordered chain of
+  `(harness, model, effort)`. Moves to the next agent **only** when a usage quota is
+  exhausted, and keeps cooldowns in `~/.local/state/superpowers-hybrid/`.
 - **`scripts/install.py`** — Idempotent global installer/uninstaller for Linux/WSL.
 - **`scripts/smoke_test.py`** — Opt-in manual disposable-directory smoke test
   to empirically verify real `read-only` and `workspace-write` CLI isolation.
@@ -59,6 +62,54 @@ python3 scripts/install.py uninstall
 - **Precedence:** Session prompt (`superpowers-hybrid on|off`, routing, review
   frequency) > optional `<repo>/.superpowers-hybrid.json` > optional
   `~/.config/superpowers-hybrid/config.json` > skill defaults.
+
+## Quota Fallback
+
+When an agent reaches its usage limit, a step can continue with the next agent in an
+approved chain. Any other failure still stops for a human decision.
+
+Add chains to either config file, replacing each placeholder with a model that your CLI
+offers. `effort` is optional:
+
+```json
+{
+  "on_quota": "ask",
+  "fallback_chains": {
+    "brainstorm": [
+      { "harness": "claude", "model": "<claude-alias>" },
+      { "harness": "codex", "model": "<codex-model-id>", "effort": "high" }
+    ],
+    "plan": [
+      { "harness": "codex", "model": "<codex-model-id>", "effort": "high" },
+      { "harness": "claude", "model": "<claude-alias>" }
+    ],
+    "implement": [
+      { "harness": "codex", "model": "<codex-model-id>", "effort": "medium" },
+      { "harness": "claude", "model": "<claude-alias>" },
+      { "harness": "agy", "model": "<agy-model-id>" }
+    ],
+    "review": [
+      { "harness": "agy", "model": "<agy-model-id>" },
+      { "harness": "codex", "model": "<codex-model-id>", "effort": "high" }
+    ]
+  }
+}
+```
+
+- **`on_quota: "ask"`** (default) stops at the first limit and names the next agent.
+  **`"auto"`** continues without asking.
+- **Read-only steps** can always fall back. With **`workspace-write`**, the next agent
+  starts only if the worktree is still identical to the base commit. Partial edits are
+  left in place for you to decide.
+- **Temporary overload** gets one wait and one retry with the same agent first.
+- **Gates 1–3** still apply. The skill presents the chains for approval.
+
+Preview what a step would use, without calling a model:
+
+```bash
+delegate-chain --step review --dry-run --access read-only --cwd . \
+  --prompt-file prompt.md --output-file out.md --log-file run.log
+```
 
 ## Automated Tests (Offline)
 
@@ -129,5 +180,9 @@ operation that still lacks evidence remains inconclusive.
   into another group or session can survive.
 - `SUPERPOWERS_HYBRID_DEPTH` prevents accidental recursive delegation and is not
   a security boundary.
+- Quota detection for Antigravity is **unverified**: its patterns come from strings in
+  the binary. An unrecognized limit appears as `failed` and stops the chain.
+- Quota fallback covers CLI workers. It does not cover native subagents or the
+  controller's own limit.
 - Cross-harness invocations from a sandboxed host session typically require user
   approval to access the target CLI's network and credential directory.

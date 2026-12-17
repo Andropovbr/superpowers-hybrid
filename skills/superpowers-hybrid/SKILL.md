@@ -18,7 +18,8 @@ packages, verification, and the canonical progress ledger. This skill adds only:
 1. Routing between **Codex**, **Antigravity (`agy`)**, and **Claude Code**. Any of
    them can be the controller, and `delegate-cli` can launch any of them as a worker.
 2. Explicit human gates before implementation, after review, and on errors.
-3. Clean cross-harness execution via the shared `delegate-cli` adapter.
+3. Clean cross-harness execution via the shared `delegate-cli` adapter, and quota
+   fallback along a human-approved chain via `delegate-chain`.
 
 ## 1. Activation, Precedence, and Config
 
@@ -55,9 +56,11 @@ this skill is active you **MUST override**:
 
 **Hard prohibitions (never violate):**
 - Never run automatic retries, fallback routing, automatic fix-loops, or automatic
-  model escalations.
-- Never allow delegated workers to spawn subagents or call `delegate-cli`, `codex`,
-  `agy`, or `claude` unless the user explicitly authorizes nested delegation.
+  model escalations. The only exception is `quota_exhausted`, handled inside
+  `delegate-chain`, along the chain and `on_quota` mode that the human approved.
+  Every result that `delegate-chain` returns with `ok: false` still stops at Gate 3.
+- Never allow delegated workers to spawn subagents or call `delegate-cli`, `delegate-chain`,
+  `codex`, `agy`, or `claude` unless the user explicitly authorizes nested delegation.
 
 ## 3. Routing, Review Frequency, and Human Gates
 
@@ -67,8 +70,9 @@ follow its rules for:
 - Dynamic model discovery (never hardcode model IDs).
 - Presenting the routing table `(phase/task -> harness, model, effort)` and
   session review frequency (`per-task`, `per-group`, or `final-only`).
-- **Gate 1:** Wait for explicit human approval of the plan, routing table, and
-  review frequency before any implementation starts.
+- **Gate 1:** Wait for explicit human approval of the plan, routing table, any
+  fallback chains with their `on_quota` mode, and review frequency before any
+  implementation starts.
 - **Gate 2:** After every independent review, stop before editing any code,
   present numbered findings (`F1`, `F2`, ...), and wait for human selection of
   which items to fix and with which `(harness, model, effort)`.
@@ -81,8 +85,9 @@ follow its rules for:
 
 At Gate 1, verify the available permission controls for each proposed route.
 Before every dispatch, print one visible routing line naming the scope, target
-harness, model, effort, verified access mode, and transport (`native` or
-`delegate-cli`). Include any limits of the permission controls.
+harness, model, effort, verified access mode, and transport (`native`,
+`delegate-cli`, or `delegate-chain`). For a chain, name every candidate in order and
+the `on_quota` mode. Include any limits of the permission controls.
 
 - **Same harness as controller:** Prefer native delegation when its effective
   permissions satisfy the requested access. A prompt instruction by itself
@@ -101,6 +106,9 @@ harness, model, effort, verified access mode, and transport (`native` or
 - **Other harness (cross-harness) or approved same-harness CLI route:**
   - Read [cli-contract.md](references/cli-contract.md) and invoke `delegate-cli`
     from `PATH` (independent execution, no `--resume`).
+  - When the approved route has a fallback chain, invoke `delegate-chain` instead,
+    following "Quota fallback chains" in
+    [routing-and-gates.md](references/routing-and-gates.md).
   - Keep raw logs in `<workspace>/logs/` and read only the compact JSON envelope
     plus the clean output or task report file.
   - Run calls that can outlast the host's foreground command limit in the
@@ -111,7 +119,7 @@ harness, model, effort, verified access mode, and transport (`native` or
   require human approval before dispatch.
 - **Mandatory prompt clause for every worker (native or external):**
   Include an explicit instruction prohibiting subagent spawning and prohibiting
-  invoking `delegate-cli`, `codex`, `agy`, or `claude`. Note that `SUPERPOWERS_HYBRID_DEPTH`
+  invoking `delegate-cli`, `delegate-chain`, `codex`, `agy`, or `claude`. Note that `SUPERPOWERS_HYBRID_DEPTH`
   in `delegate-cli` is an accidental-delegation guard, not a security boundary.
 
 ## 5. Ledger Compatibility and Resumption
@@ -119,7 +127,8 @@ harness, model, effort, verified access mode, and transport (`native` or
 - Keep `<workspace>/progress.md` in **100% canonical Superpowers format**
   (Line 1 `# SDD ledger — plan: <plan-path>`, completed tasks as
   `Task <N>: complete (...)`, and **never** write `fix round` lines).
-- Store hybrid-only session state (approved routing table, `review_frequency`,
+- Store hybrid-only session state (approved routing table, fallback chains and
+  `on_quota`, `review_frequency`,
   implementation handoff, background dispatches, pending Gate 2 findings and any
   Gate 3 pause) in
   `<workspace>/hybrid-session.md` inside the Superpowers workspace.

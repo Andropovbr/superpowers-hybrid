@@ -48,3 +48,10 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
 - In `workspace-write`, the chain stops if the attempt changed any tracked, untracked
   or ignored file or HEAD, if the tree was not at BASE, or if it cannot be verified
   (no Git, or `--add-dir`). Nothing is reset.
+
+## Implemented (phase 5)
+
+- The controller never falls back by itself. The only exception to the ban lives inside
+  `delegate-chain`, so every failure it returns still stops at Gate 3.
+- Config chains are proposals until approved at Gate 1. The controller then passes them
+  as `--candidate`, so a later config edit cannot change the approved route.

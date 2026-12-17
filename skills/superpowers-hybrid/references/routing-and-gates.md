@@ -56,10 +56,13 @@ After `writing-plans` saves the plan:
    native delegation in the same harness when it meets that requirement. If
    native delegation cannot meet it, propose the CLI route, including for the
    same harness. If neither route can meet it, pause for a human decision.
+   When a route has a fallback chain, list every candidate in order and the
+   `on_quota` mode. The access must be enforceable for every candidate.
 3. Present the proposed `review_frequency` (and task groupings if `per-group`).
 4. Wait for explicit human approval before creating/starting implementation tasks.
 
-Record the approved routing matrix and `review_frequency` in
+Record the approved routing matrix, fallback chains, `on_quota`, and
+`review_frequency` in
 `<workspace>/hybrid-session.md` (not in `progress.md`).
 
 ### Gate 2 — Post-Review Human Triage
@@ -77,17 +80,56 @@ Whenever an independent review finishes:
 
 ### Gate 3 — Failures, Blockers, and Permission Denials
 Stop immediately and report diagnostics (never retry, fallback, or escalate) if:
-- `delegate-cli` returns `ok: false` (`failed`, `timeout`, `permission_blocked`,
+- `delegate-cli` or `delegate-chain` returns `ok: false` (`failed`, `timeout`, `permission_blocked`,
   `blocked_recursion`, `invalid_output`, `missing_binary`, `invalid_args`,
   `quota_exhausted`).
 - A worker reports `BLOCKED` or `NEEDS_CONTEXT`.
 - A worker reports `DONE_WITH_CONCERNS` involving correctness or scope ambiguity.
+
+The approved quota fallback happens inside `delegate-chain`, before it returns. For a
+returned `quota_exhausted`, report `attempts` and handle `chain_stop`:
+
+- `ask`: present the limit, its reset time, and `next_candidate`. Once the human
+  authorizes that candidate, run `delegate-chain` again with the approved chain
+  starting there, and new output and log files.
+- `partial_edits`: list `changed_paths` and leave the worktree as it is. The human
+  decides whether to keep, finish, or discard the edits. Never reset or clean them
+  without that decision.
+- `tree_not_at_base` or `unverifiable_tree`: explain why another writer could not
+  start safely, and wait for the human decision.
+- `chain_exhausted`: report each candidate's reset time. No candidate is left.
 
 Before yielding to the human, record an open `Gate 3 Pause` in
 `<workspace>/hybrid-session.md` with the blocked scope, worker status, exact
 diagnostic, log path when available, and the requirement for explicit human
 authorization to proceed. Record the human decision in the same file before
 closing the pause and follow only the authorized action.
+
+### Quota fallback chains
+
+A chain is an ordered list of `(harness, model, effort)` for one step. The optional
+`fallback_chains` config has the keys `brainstorm`, `plan`, `implement`, and `review`.
+For each step and setting, the session overrides the project, which overrides the
+global config.
+
+- **Approval:** config is a proposal. Present the chains at Gate 1. For a step that
+  runs before Gate 1, present its chain and wait for approval before dispatch. For
+  fixes, the human approves the chain at Gate 2.
+- **`on_quota`:** `ask` is the default. It stops at the first limit, even a temporary
+  one, and returns `next_candidate` for the human to authorize. `auto` continues along the chain. Use `auto` only when the user's config or
+  message sets it; never choose it yourself.
+- **Dispatch:** pass the approved chain with one `--candidate` per entry and the
+  approved `--on-quota`, so a later config edit cannot change the route. With
+  `workspace-write`, also pass the recorded `BASE` in `--base`.
+- **Only quota moves the chain:** `failed`, `timeout`, `permission_blocked`, and every
+  other error stop it. An `agy` limit reported as `failed` stops it too.
+- **Writers:** the next writer starts only if the attempt changed nothing and the tree
+  matches `BASE`. Commit or resolve earlier work before dispatching the chain.
+- **Native delegation has no chain:** a limit on a native subagent stops at Gate 3.
+  To use a chain with the controller's own harness, propose `delegate-chain` as the
+  transport. A chain cannot help when the controller itself reaches its limit.
+- **Reporting:** after every run, name the candidate that did the work and any that
+  were limited or skipped. Record them in `<workspace>/hybrid-session.md`.
 
 ### Claude Code native subagents
 
@@ -113,7 +155,8 @@ closing the pause and follow only the authorized action.
 Claude Code stops waiting for a foreground shell command after at most 10 minutes
 by default, the same as the adapter's default `--timeout`. There, start
 `delegate-cli` with `run_in_background: true`. On any host, use the background when
-the timeout can exceed the foreground limit.
+the timeout can exceed the foreground limit. `delegate-chain` applies `--timeout` to
+each attempt, so run it in the background: the total can be several times longer.
 
 1. Before launching, add a `Background Dispatch` entry to
    `<workspace>/hybrid-session.md` with status `running`, the scope, approved route
@@ -171,8 +214,8 @@ When resuming a plan in any supported controller:
 4. Resolve every `Background Dispatch` still marked `running` before choosing
    other work. Never dispatch the same scope again while one is unresolved:
    - Envelope file holds complete JSON: mark it `finished` and process the result.
-   - No complete envelope, but a `delegate-cli` process with the recorded
-     `--log-file` is alive: wait for it.
+   - No complete envelope, but a `delegate-cli` or `delegate-chain` process with the
+     recorded `--log-file` is alive: wait for it.
    - Neither: the outcome is unknown. Open a `Gate 3 Pause` with the recorded
      paths and the current worktree status.
 5. If a `Gate 3 Pause` is open, surface the saved diagnostic and wait for

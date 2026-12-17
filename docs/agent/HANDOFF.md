@@ -12,12 +12,11 @@ human approval after each phase.
   and Codex CLIs on loopback. `delegate-cli` alone never falls back.
 - **Phase 4 (`delegate-chain` and cooldown):** done, tested offline and with the real
   Claude and Codex CLIs on loopback.
-- **Next:** Phase 5 (skill, references and README), awaiting approval. Until then the
-  skill still forbids fallback and does not mention `delegate-chain`.
+- **Phase 5 (skill, references and README):** done. All phases are complete.
+- **Next:** the user decides how to integrate the branch.
 
 Open points:
 
 - The agy quota error text is unverified.
-- The skill text was not tested with live agents (paid calls need authorization).
+- The skill text, including the quota exception, was not tested with live agents (paid calls need authorization).
 - The global links were reinstalled on 2026-12-17 and follow this checkout's branch.
-  `delegate-chain` is not linked yet; run `scripts/install.py install`.

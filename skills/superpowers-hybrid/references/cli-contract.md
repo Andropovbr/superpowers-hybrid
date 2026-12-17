@@ -1,4 +1,4 @@
-# `delegate-cli` Contract Reference
+# `delegate-cli` and `delegate-chain` Contract Reference
 
 `delegate-cli` is a stateless CLI invocation adapter on `PATH`. It performs no
 routing, no Git operations, no ledger reads/writes, no scheduling, and no retries.
@@ -93,11 +93,70 @@ failure can still appear as `failed`.
 | :--- | :---: | :--- |
 | `completed` (`ok: true`) | `0` | Read `--output-file`. For implementation, verify the report, worktree diff and tests before the controller stages and commits the changes. |
 | `permission_blocked` | `6` | Stop at Gate 3. Report `permission_warnings` and `--log-file`; note that `agy -p` soft-denies tools with exit `0`. |
-| `quota_exhausted` | `8` | Stop at Gate 3. Report `quota_kind`, `quota_scope`, `reset_at`, and whether the time is estimated. A writing worker may have left partial edits. |
+| `quota_exhausted` | `8` | Stop at Gate 3. Only `delegate-chain` may move to another agent. Report `quota_kind`, `quota_scope`, `reset_at`, and whether the time is estimated. A writing worker may have left partial edits. |
 | `invalid_output` | `7` | Stop at Gate 3. Do not treat `process_ok: true` as success; inspect `error` and `--log-file`. |
 | `timeout` | `5` | Stop at Gate 3. The adapter sent termination to the original child process group and bounded the wait for its output. |
 | `blocked_recursion` | `3` | Stop at Gate 3. Accidental nested delegation was intercepted. |
 | `missing_binary` / `invalid_args` / `failed` | `4` / `2` / `1` | Stop at Gate 3 and report exact `error` and `--log-file`. `missing_binary` also covers the sandbox programs required by `claude` with `workspace-write`. |
+
+## `delegate-chain`
+
+`delegate-chain` runs `delegate-cli` along an ordered chain and moves to the next
+candidate only on `quota_exhausted`. Any other status ends the run with that result.
+
+```bash
+delegate-chain \
+  --candidate <harness> <model-id> <effort|default> \
+  --candidate <harness> <model-id> <effort|default> \
+  --on-quota <ask|auto> \
+  --access <read-only|workspace-write> \
+  --cwd <worktree-path> \
+  --base <BASE-commit> \
+  --prompt-file <workspace>/prompts/<step>.md \
+  --output-file <workspace>/outputs/<step>.md \
+  --log-file <workspace>/logs/<step>.log \
+  --timeout 600
+```
+
+- `--candidate` repeats in order of preference. `default` omits the effort. Without it,
+  `--step <brainstorm|plan|implement|review>` reads the chain from the config.
+- `--base` applies to `workspace-write`. It defaults to the current `HEAD`.
+- `--timeout` applies to each attempt. Attempt N logs to `<step>.attempt-N.log`.
+- `--dry-run` prints the resolved chain, settings, and active cooldowns without
+  launching a worker.
+- `--add-dir` and `--allow-nested` work as in `delegate-cli`. The prompt must be a file.
+
+On `usage_limit`, it saves a cooldown until the reset and skips that candidate in later
+runs. On `rate_limit`, it waits, tries the same candidate once more, and then moves on.
+
+| Option | Config key | Default | Meaning |
+| :--- | :--- | :---: | :--- |
+| `--on-quota` | `on_quota` | `ask` | `ask` stops at the first limit; `auto` continues |
+| `--quota-cooldown` | `quota_cooldown_seconds` | `3600` | Cooldown when the reset time is unknown |
+| `--rate-limit-wait` | `rate_limit_wait_seconds` | `60` | Wait when the CLI gives no delay |
+| `--rate-limit-max-wait` | `rate_limit_max_wait_seconds` | `300` | A longer wait is treated as a cooldown |
+
+Cooldowns are saved in `${XDG_STATE_HOME:-$HOME/.local/state}/superpowers-hybrid/cooldowns.json`
+with a salted hash of the account. Pass `--ignore-cooldown` only when the human asks to
+try anyway. It also skips the `agy usage` check made before each `agy` dispatch.
+
+The output is the `delegate-cli` envelope of the last candidate, plus:
+
+- `attempts`: every candidate tried or skipped, with its status, quota fields, and log.
+  Skipped ones have the status `skipped_cooldown` or `skipped_exhausted`.
+- `chain_stop`: why a limited chain ended, otherwise `null`.
+  - `ask`: the mode is `ask` and a candidate is limited.
+  - `partial_edits`: the attempt changed files or `HEAD`.
+  - `tree_not_at_base`: the tree already differed from `BASE`.
+  - `unverifiable_tree`: no Git repository, or `--add-dir` was used.
+  - `chain_exhausted`: every candidate is limited.
+- `next_candidate`: the next one without a saved cooldown, or `null`.
+- `changed_paths`: up to 50 paths behind `partial_edits` or `tree_not_at_base`. Ignored
+  files count as edits.
+- `chain_warnings`: problems such as a cooldown that could not be saved. Report them.
+- `on_quota`: the mode that was applied.
+
+Exit codes and statuses are those of `delegate-cli`.
 
 ## Sandbox and Isolation Caveat
 
