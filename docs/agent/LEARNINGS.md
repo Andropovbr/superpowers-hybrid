@@ -36,6 +36,12 @@ API with a temporary HOME and fake keys. No model was called.
   `command.data.groups[].buckets[]` with `remaining_fraction` and an optional
   UTC `reset_time`.
 
+## Account identity (local, no model call)
+
+- Claude: `claude auth status` prints JSON with `orgId` and `email`.
+- Codex: `tokens.account_id` in `~/.codex/auth.json`.
+- agy: `id_token_email` in `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+
 ## Claude worker permissions
 
 - `--permission-mode dontAsk --tools Read,Grep,Glob --setting-sources ""` removed

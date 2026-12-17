@@ -15,6 +15,7 @@ from pathlib import Path
 PLUGIN_NAME = "superpowers-hybrid"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DELEGATE_CLI_SRC = REPO_ROOT / "bin" / "delegate-cli"
+DELEGATE_CHAIN_SRC = REPO_ROOT / "bin" / "delegate-chain"
 SKILL_SRC = REPO_ROOT / "skills" / PLUGIN_NAME
 
 DEFAULT_CONFIG = {
@@ -22,16 +23,19 @@ DEFAULT_CONFIG = {
     "review_frequency": "per-task",
     "default_timeout_seconds": 600,
     "phase_preferences": {},
+    "on_quota": "ask",
+    "fallback_chains": {},
 }
 
 
-def _targets(home: Path, bin_dir: Path | None) -> tuple[Path, Path, Path, Path]:
+def _targets(home: Path, bin_dir: Path | None) -> tuple[Path, Path, Path, Path, Path]:
     resolved_bin = bin_dir if bin_dir is not None else (home / ".local" / "bin")
     cli_link = resolved_bin / "delegate-cli"
+    chain_link = resolved_bin / "delegate-chain"
     codex_skill_link = home / ".agents" / "skills" / PLUGIN_NAME
     claude_skill_link = home / ".claude" / "skills" / PLUGIN_NAME
     config_file = home / ".config" / PLUGIN_NAME / "config.json"
-    return cli_link, codex_skill_link, claude_skill_link, config_file
+    return cli_link, chain_link, codex_skill_link, claude_skill_link, config_file
 
 
 def _ensure_symlink(link_path: Path, target: Path, *, force: bool, dry_run: bool) -> str:
@@ -120,19 +124,23 @@ def install_all(
     init_config: bool = False,
 ) -> dict:
     home_dir = Path(home) if home is not None else Path.home()
-    cli_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
+    cli_link, chain_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
 
     # Detect collisions at every destination before changing any link.
     cli_state = _ensure_symlink(cli_link, DELEGATE_CLI_SRC, force=force, dry_run=True)
+    chain_state = _ensure_symlink(chain_link, DELEGATE_CHAIN_SRC, force=force, dry_run=True)
     codex_state = _ensure_symlink(codex_link, SKILL_SRC, force=force, dry_run=True)
     claude_state = _ensure_symlink(claude_link, SKILL_SRC, force=force, dry_run=True)
-    if not dry_run and DELEGATE_CLI_SRC.is_file():
-        mode = stat.S_IMODE(DELEGATE_CLI_SRC.stat().st_mode)
+    for source in (DELEGATE_CLI_SRC, DELEGATE_CHAIN_SRC):
+        if dry_run or not source.is_file():
+            continue
+        mode = stat.S_IMODE(source.stat().st_mode)
         executable_mode = mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
         if mode != executable_mode:
-            DELEGATE_CLI_SRC.chmod(executable_mode)
+            source.chmod(executable_mode)
     if not dry_run:
         cli_state = _ensure_symlink(cli_link, DELEGATE_CLI_SRC, force=force, dry_run=False)
+        chain_state = _ensure_symlink(chain_link, DELEGATE_CHAIN_SRC, force=force, dry_run=False)
         codex_state = _ensure_symlink(codex_link, SKILL_SRC, force=force, dry_run=False)
         claude_state = _ensure_symlink(claude_link, SKILL_SRC, force=force, dry_run=False)
 
@@ -158,6 +166,7 @@ def install_all(
     return {
         "ok": agy_ok,
         "delegate_cli": {"path": str(cli_link), "status": cli_state},
+        "delegate_chain": {"path": str(chain_link), "status": chain_state},
         "codex_skill": {"path": str(codex_link), "status": codex_state},
         "claude_skill": {"path": str(claude_link), "status": claude_state},
         "antigravity_plugin": agy_result,
@@ -174,9 +183,10 @@ def uninstall_all(
     dry_run: bool = False,
 ) -> dict:
     home_dir = Path(home) if home is not None else Path.home()
-    cli_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
+    cli_link, chain_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
 
     cli_state = _remove_owned_symlink(cli_link, DELEGATE_CLI_SRC, dry_run=dry_run)
+    chain_state = _remove_owned_symlink(chain_link, DELEGATE_CHAIN_SRC, dry_run=dry_run)
     codex_state = _remove_owned_symlink(codex_link, SKILL_SRC, dry_run=dry_run)
     claude_state = _remove_owned_symlink(claude_link, SKILL_SRC, dry_run=dry_run)
 
@@ -192,6 +202,7 @@ def uninstall_all(
     return {
         "ok": agy_ok,
         "delegate_cli": {"path": str(cli_link), "status": cli_state},
+        "delegate_chain": {"path": str(chain_link), "status": chain_state},
         "codex_skill": {"path": str(codex_link), "status": codex_state},
         "claude_skill": {"path": str(claude_link), "status": claude_state},
         "antigravity_plugin": agy_result,
@@ -206,7 +217,7 @@ def check_status(
     agy_bin: str | None = None,
 ) -> dict:
     home_dir = Path(home) if home is not None else Path.home()
-    cli_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
+    cli_link, chain_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
 
     def _inspect_link(link_path: Path, expected: Path) -> str:
         if link_path.is_symlink():
@@ -224,6 +235,11 @@ def check_status(
             "path": str(cli_link),
             "status": _inspect_link(cli_link, DELEGATE_CLI_SRC),
             "on_path": shutil.which("delegate-cli") is not None,
+        },
+        "delegate_chain": {
+            "path": str(chain_link),
+            "status": _inspect_link(chain_link, DELEGATE_CHAIN_SRC),
+            "on_path": shutil.which("delegate-chain") is not None,
         },
         "codex_skill": {
             "path": str(codex_link),

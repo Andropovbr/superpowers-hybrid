@@ -32,14 +32,19 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
 - A limit takes precedence over an earlier tool denial because it ended the run. The
   denial stays in `permission_warnings`.
 
-## Pending implementation
+## Implemented (phase 4)
 
-- **Phase 4:**
-  - `usage_limit`: cooldown until reset, then fallback.
-  - `rate_limit` or overload: wait `retry_after` or 60 s (configurable), retry the
-    same agent once, then fall back.
-  - Cooldown scope is harness + account, narrowed to a model or family only with
-    evidence.
-  - Detect partial edits by comparing `git status --porcelain --ignored` before and
-    after the attempt, in addition to the comparison with BASE.
-  - Check `agy usage --json` before dispatch and skip agy if it is exhausted.
+- `bin/delegate-chain` wraps `delegate-cli`, which stays stateless. Only
+  `quota_exhausted` moves the chain; any other status is returned unchanged.
+- `on_quota` defaults to `ask`: stop at the first limit, including a temporary one,
+  and return `next_candidate`. `auto` must be chosen by the user.
+- `usage_limit` is saved as a cooldown until reset. `rate_limit` waits, retries the
+  same agent once, then falls back. A wait above 300 s (configurable) skips the retry
+  and is saved as a cooldown.
+- Cooldown scope is harness + account, narrowed only with evidence: a Claude family, a
+  Codex model, or the agy usage group that lists the model.
+- The state stores a salted hash of the account, never an email or token. An
+  unidentified account applies the cooldown to the whole harness.
+- In `workspace-write`, the chain stops if the attempt changed any tracked, untracked
+  or ignored file or HEAD, if the tree was not at BASE, or if it cannot be verified
+  (no Git, or `--add-dir`). Nothing is reset.

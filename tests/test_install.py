@@ -123,6 +123,17 @@ print("ok")
         self.assertFalse((self.fake_home / ".local/bin/delegate-cli").is_symlink())
         self.assertFalse((self.fake_home / ".agents/skills/superpowers-hybrid").is_symlink())
 
+    def test_delegate_chain_is_linked_next_to_delegate_cli(self):
+        mod = load_installer()
+        kwargs = {"home": self.fake_home, "agy_bin": str(self.fake_agy)}
+        link = self.fake_home / ".local" / "bin" / "delegate-chain"
+        self.assertEqual(mod.install_all(**kwargs)["delegate_chain"], {"path": str(link), "status": "linked"})
+        self.assertEqual(link.resolve(), (REPO_ROOT / "bin" / "delegate-chain").resolve())
+        self.assertTrue(os.access(link, os.X_OK))
+        self.assertEqual(mod.check_status(**kwargs)["delegate_chain"]["status"], "installed")
+        self.assertEqual(mod.uninstall_all(**kwargs)["delegate_chain"]["status"], "removed")
+        self.assertFalse(link.is_symlink())
+
     def test_force_replaces_dangling_links_from_a_moved_checkout(self):
         mod = load_installer()
         moved = Path(self.tmp.name) / "moved-checkout"
@@ -177,6 +188,8 @@ print("ok")
         self.assertEqual(cfg["enabled"], True)
         self.assertEqual(cfg["review_frequency"], "per-task")
         self.assertEqual(cfg["phase_preferences"], {})
+        self.assertEqual(cfg["on_quota"], "ask")
+        self.assertEqual(cfg["fallback_chains"], {})
 
         # Does not overwrite existing user config
         cfg["review_frequency"] = "final-only"
