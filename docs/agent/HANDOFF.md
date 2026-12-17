@@ -1,8 +1,8 @@
 # Handoff
 
 Work: Claude Code as third harness, then quota fallback (phases 0-5).
-Branch: `feat/claude-and-quota-fallback`. One commit per phase, no push. Stop for
-human approval after each phase.
+Status: complete. Merged into local `main` on 2026-12-17 from
+`feat/claude-and-quota-fallback`, which was kept. Pushing is up to the user.
 
 - **Phase 0 (diagnosis):** done. Findings are in `LEARNINGS.md`.
 - **Phase 1 (Claude as controller):** done. Decisions are in `DECISIONS.md`.
@@ -17,7 +17,8 @@ human approval after each phase.
   Claude workers on a small real project. Gates 1 and 2 stopped for the human. It exposed
   three gaps in the skill text, now fixed: no directory for steps before the plan,
   missing routing lines, and a review record left as `running`.
-- **Next:** the user decides how to integrate the branch.
+- **Next:** watch the first real project for the open points below. If agy reports a
+  limit as `failed`, use its log to replace the unverified patterns.
 
 Open points:
 
