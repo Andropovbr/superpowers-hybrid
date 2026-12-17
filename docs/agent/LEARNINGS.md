@@ -1,0 +1,42 @@
+# Learnings
+
+Verified 2026-12-17 with Claude Code 2.1.351, codex-cli 0.178.0 and agy 1.5.31.
+The Claude and Codex entries come from the real CLIs pointed at a fake loopback
+API with a temporary HOME and fake keys. No model was called.
+
+## Quota errors
+
+- **Claude (`-p --output-format json`)** exits `1` with `is_error: true`,
+  `subtype: "success"`, `api_error_status: 429` and `terminal_reason:
+  "api_error"`. Never use `subtype` as the success test.
+  - Plan limit (OAuth): `result` is `You've hit your limit · resets 10:23am
+    (America/Sao_Paulo)`. Docs list session, weekly, Opus and Sonnet variants.
+  - Temporary throttle (OAuth) has the same status fields, but `result` says
+    `Server is temporarily limiting requests (not your usage limit)`.
+  - API key: `API Error: Request rejected (429) · ...`, with no reset time.
+  - The result has no structured reset field, so the time must be parsed.
+- **Codex (`exec --json`)** exits `1` and emits `error` then `turn.failed`, each
+  with only a message. Plan limit: `You’ve hit your usage limit. ... try again at
+  10:22 AM.` (typographic apostrophe, local time, no timezone; other days include
+  the date). Exhausted 429 retries: `exceeded retry limit, last status: 429 Too
+  Many Requests`.
+- `delegate-cli` currently reports the Codex plan limit as `failed`, with the last
+  stderr line as `error`. That line is an unrelated approval hint.
+- **agy:** the quota error envelope is **unverified**. A fake `GEMINI_API_KEY`
+  with `GOOGLE_GEMINI_BASE_URL` did not work: the CLI still asked for login.
+  `agy usage --json` makes no model call and returns
+  `command.data.groups[].buckets[]` with `remaining_fraction` and an optional
+  UTC `reset_time`.
+
+## Claude worker permissions
+
+- `--permission-mode dontAsk --tools Read,Grep,Glob --setting-sources ""` removed
+  Write and Bash even when user settings allowed them. Calls to removed tools do
+  not appear in `permission_denials`.
+- `dontAsk` denied a Read outside the working directory and listed it there.
+- `acceptEdits` with `--permission-prompts none` denied Write outside the working
+  directory and `echo x > ../escape.txt`, but ran `echo x > b.txt` inside it.
+- `sandbox.enabled` with `failIfUnavailable` refuses to start here: `socat` is
+  missing. The Bash sandbox does not cover Edit or Write.
+- `permission_denials` is structured and can be non-empty with exit `0`.
+- `claude -p` runs from inside a Claude Code session without extra setup.
