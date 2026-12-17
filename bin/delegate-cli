@@ -13,9 +13,11 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, NamedTuple
+from zoneinfo import ZoneInfo
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -25,6 +27,7 @@ EXIT_MISSING_BINARY = 4
 EXIT_TIMEOUT = 5
 EXIT_PERMISSION_BLOCKED = 6
 EXIT_INVALID_OUTPUT = 7
+EXIT_QUOTA_EXHAUSTED = 8
 
 DEPTH_ENV_VAR = "SUPERPOWERS_HYBRID_DEPTH"
 VALID_HARNESSES = ("codex", "agy", "claude")
@@ -61,7 +64,56 @@ PERMISSION_WARNING_PATTERNS = (
     re.compile(r"tool .* denied", re.IGNORECASE),
 )
 
+# Quota patterns run only on failure messages written by each CLI, never on tool
+# output, file contents, or model text.
+CODEX_USAGE_LIMIT = re.compile(
+    r"You['\u2019]ve hit your usage limit|You hit your spend cap|Your workspace is out of credits"
+    r"|Quota exceeded\.|Your API (?:key|project|organization) has reached its spend limit"
+)
+CODEX_RATE_LIMIT = re.compile(
+    r"exceeded retry limit, last status: 429\b|rate limit exceeded:|Selected model is at capacity"
+    r"|We['\u2019]re currently experiencing high demand"
+)
+CODEX_LIMITED_MODEL = re.compile(r"hit your usage limit for (.+?)\. Switch to another model")
+CLAUDE_USAGE_LIMIT = re.compile(
+    r"(?:API Error: )?(?:You['\u2019]ve hit your\b.*\blimit\b|spend limit reached|Credit balance (?:is )?too low)",
+    re.IGNORECASE,
+)
+CLAUDE_LIMITED_FAMILY = re.compile(r"hit your (opus|sonnet) limit|^seven_day_(opus|sonnet)$", re.IGNORECASE)
+CLAUDE_TRANSIENT_STATUSES = (429, 529)
+# UNVERIFIED: taken from strings in the agy binary. No real agy quota failure has
+# been captured yet.
+AGY_USAGE_LIMIT = re.compile(
+    r"QUOTA_EXHAUSTED|(?<!disk )quota (?:reached|exceeded|exhausted)|AI credits balance is too low", re.IGNORECASE,
+)
+AGY_RATE_LIMIT = re.compile(r"RATE_LIMIT_EXCEEDED|RESOURCE_EXHAUSTED|\brate limit|\b429\b", re.IGNORECASE)
+
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+RESET_TIMESTAMP = re.compile(
+    r"(?:\bresets?|\btry again|quotaResetTimeStamp)\W+(?:at\s+)?"
+    r"(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d(?::\d\d)?)(?:\.\d+)?\s*(?:UTC|Z)\b",
+    re.IGNORECASE,
+)
+RESET_CLOCK = re.compile(
+    r"\b(?:resets?|try again)\s+(?:at\s+|on\s+)?"
+    rf"(?:(?P<weekday>{'|'.join(WEEKDAYS)})\s+"
+    rf"|(?P<month>{'|'.join(MONTHS)})\s+(?P<day>\d{{1,2}})(?:st|nd|rd|th)?,\s+(?:(?P<year>\d{{4}})\s+)?)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d\d))?\s*(?P<half>[ap])m\b(?:\s+\((?P<zone>[^)]+)\))?",
+    re.IGNORECASE,
+)
+RETRY_DELAY = re.compile(
+    r"(?:retryDelay|quotaResetDelay)\W+(?=\d)(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?\b", re.IGNORECASE,
+)
+
 CODEX_ERROR_EVENT_TYPES = frozenset({"error", "turn.failed", "response.failed"})
+
+
+class QuotaSignal(NamedTuple):
+    kind: str
+    scope: str
+    message: str
+    reset: datetime | None
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -80,9 +132,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--add-dir", action="append", default=[])
     parser.add_argument("--allow-nested", action="store_true", default=False)
+    parser.add_argument(
+        "--quota-cooldown", type=float, default=3600.0,
+        help="retry_after estimate in seconds for a usage limit with no readable reset time",
+    )
+    parser.add_argument(
+        "--rate-limit-wait", type=float, default=60.0,
+        help="retry_after estimate in seconds for a rate limit with no readable retry time",
+    )
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or args.timeout < 0:
         parser.error("--timeout must be finite and >= 0")
+    for flag, value in (("--quota-cooldown", args.quota_cooldown), ("--rate-limit-wait", args.rate_limit_wait)):
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"{flag} must be finite and >= 0")
     if args.add_dir and args.access == "read-only":
         parser.error("--add-dir requires --access workspace-write")
     return args
@@ -499,6 +562,175 @@ def parse_claude_output(
     return True, "completed", response, observed_model, warnings, None
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _format_utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_reset_time(text: str, now: datetime) -> datetime | None:
+    """Read a reset time from a CLI message. Return None instead of guessing."""
+    stamp = RESET_TIMESTAMP.search(text)
+    try:
+        if stamp:
+            return datetime.fromisoformat(f"{stamp[1]}T{stamp[2]}").replace(tzinfo=timezone.utc)
+        clock = RESET_CLOCK.search(text)
+        if not clock:
+            return None
+        hour = int(clock["hour"])
+        if not 1 <= hour <= 12:
+            return None
+        # Without a zone in the message, the CLI printed local time.
+        zone = ZoneInfo(clock["zone"]) if clock["zone"] else None
+        current = now.astimezone(zone).replace(tzinfo=None, second=0, microsecond=0)
+        moment = current.replace(
+            hour=hour % 12 + (12 if clock["half"].lower() == "p" else 0), minute=int(clock["minute"] or 0),
+        )
+        if clock["month"]:
+            month = MONTHS.index(clock["month"].lower()) + 1
+            year = int(clock["year"] or current.year)
+            moment = moment.replace(year=year, month=month, day=int(clock["day"]))
+            if moment < current and not clock["year"]:
+                moment = moment.replace(year=year + 1)
+            if moment < current:
+                return None
+        elif clock["weekday"]:
+            moment += timedelta(days=(WEEKDAYS.index(clock["weekday"].lower()) - moment.weekday()) % 7)
+            if moment < current:
+                moment += timedelta(days=7)
+        elif moment < current:
+            moment += timedelta(days=1)
+        if moment == current:
+            # The CLI dropped the seconds, so the reset is later in this minute.
+            moment += timedelta(minutes=1)
+        # A naive datetime is converted with the local rules for its own date.
+        return (moment.replace(tzinfo=zone) if zone else moment).astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError, LookupError):
+        return None
+
+
+def _parse_retry_delay(text: str, now: datetime) -> datetime | None:
+    match = RETRY_DELAY.search(text)
+    if not match or not any(match.groups()):
+        return None
+    hours, minutes, seconds = (float(part or 0) for part in match.groups())
+    try:
+        return now + timedelta(seconds=math.ceil(hours * 3600 + minutes * 60 + seconds))
+    except OverflowError:
+        return None
+
+
+def _json_events(stdout_text: str) -> list[dict]:
+    events: list[dict] = []
+    for line in stdout_text.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _detect_codex_quota(stdout_text: str, now: datetime) -> QuotaSignal | None:
+    message: str | None = None
+    for event in _json_events(stdout_text):
+        if event.get("type") == "turn.completed":
+            return None
+        # Plain "error" events can be retries. Only turn.failed ends the run.
+        if event.get("type") == "turn.failed" and isinstance(event.get("error"), dict):
+            message = event["error"].get("message")
+    if not isinstance(message, str):
+        return None
+    if CODEX_USAGE_LIMIT.match(message):
+        kind = "usage_limit"
+    elif CODEX_RATE_LIMIT.match(message):
+        kind = "rate_limit"
+    else:
+        return None
+    model = CODEX_LIMITED_MODEL.search(message)
+    return QuotaSignal(kind, f"model:{model[1]}" if model else "account", message, parse_reset_time(message, now))
+
+
+def _detect_claude_quota(stdout_text: str, now: datetime) -> QuotaSignal | None:
+    result: dict = {}
+    limit: dict = {}
+    for event in _json_events(stdout_text):
+        if event.get("type") == "result":
+            result = event
+        elif event.get("type") == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict):
+            limit = event["rate_limit_info"]
+    message = result.get("result")
+    if result.get("is_error") is not True or result.get("terminal_reason") != "api_error" or not isinstance(message, str):
+        return None
+
+    status = result.get("api_error_status")
+    window = limit.get("rateLimitType")
+    # A temporary throttle is also "rejected", but it names no plan window.
+    rejected = status == 429 and limit.get("status") == "rejected" and isinstance(window, str)
+    if rejected or CLAUDE_USAGE_LIMIT.match(message):
+        family = CLAUDE_LIMITED_FAMILY.search(window if rejected else "") or CLAUDE_LIMITED_FAMILY.search(message)
+        scope = f"model:{(family[1] or family[2]).lower()}" if family else "account"
+        reset = None
+        resets_at = limit.get("resetsAt") if rejected else None
+        if isinstance(resets_at, (int, float)):
+            try:
+                reset = datetime.fromtimestamp(resets_at, timezone.utc)
+            except (ValueError, OverflowError, OSError):
+                reset = None
+        return QuotaSignal("usage_limit", scope, message, reset or parse_reset_time(message, now))
+    if status in CLAUDE_TRANSIENT_STATUSES:
+        return QuotaSignal("rate_limit", "account", message, parse_reset_time(message, now))
+    return None
+
+
+def _detect_agy_quota(stdout_text: str, stderr_text: str, now: datetime) -> QuotaSignal | None:
+    try:
+        payload = json.loads(stdout_text)
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict):
+        if payload.get("status") == "SUCCESS" or not payload.get("error"):
+            return None
+        error = payload["error"]
+        message = error if isinstance(error, str) else json.dumps(error)
+    else:
+        message = stderr_text.strip()
+    if AGY_USAGE_LIMIT.search(message):
+        kind = "usage_limit"
+    elif AGY_RATE_LIMIT.search(message):
+        kind = "rate_limit"
+    else:
+        return None
+    return QuotaSignal(kind, "account", message, parse_reset_time(message, now) or _parse_retry_delay(message, now))
+
+
+def detect_quota(args: argparse.Namespace, stdout_text: str, stderr_text: str) -> tuple[str, dict] | None:
+    """Return the CLI message and the envelope fields when a limit ended the run."""
+    now = _utc_now()
+    if args.harness == "codex":
+        signal_ = _detect_codex_quota(stdout_text, now)
+    elif args.harness == "claude":
+        signal_ = _detect_claude_quota(stdout_text, now)
+    else:
+        signal_ = _detect_agy_quota(stdout_text, stderr_text, now)
+    if signal_ is None:
+        return None
+    reset = signal_.reset
+    if reset is None:
+        estimate = args.quota_cooldown if signal_.kind == "usage_limit" else args.rate_limit_wait
+        reset = now + timedelta(seconds=min(estimate, timedelta(days=365).total_seconds()))
+    return signal_.message, {
+        "quota_kind": signal_.kind,
+        "quota_scope": signal_.scope,
+        "reset_at": _format_utc(reset),
+        "retry_after": max(0, math.ceil((reset - now).total_seconds())),
+        "retry_after_estimated": signal_.reset is None,
+    }
+
+
 def _terminate_process_group(proc: subprocess.Popen) -> tuple[str, str]:
     """Terminate members of the original group and bound the wait for its pipes."""
     def signal_group(sig: signal.Signals) -> None:
@@ -548,6 +780,7 @@ def _make_envelope(
     output_file: str | None,
     log_file: str | None,
     error: str | None,
+    quota: dict | None = None,
 ) -> dict:
     return {
         "ok": ok,
@@ -566,6 +799,13 @@ def _make_envelope(
         "output_file": output_file,
         "log_file": log_file,
         "error": error,
+        **(quota or {
+            "quota_kind": None,
+            "quota_scope": None,
+            "reset_at": None,
+            "retry_after": None,
+            "retry_after_estimated": False,
+        }),
     }
 
 
@@ -611,7 +851,7 @@ def run_delegation(
         code: int, status: str, error: str | None = None, *,
         process_ok: bool = False, agent_ok: bool = False,
         returncode: int | None = None, observed_model: str | None = None,
-        warnings: list[str] | None = None,
+        warnings: list[str] | None = None, quota: dict | None = None,
     ) -> tuple[int, dict]:
         return code, _make_envelope(
             ok=process_ok and agent_ok,
@@ -630,6 +870,7 @@ def run_delegation(
             output_file=args.output_file if args else None,
             log_file=args.log_file if args else None,
             error=error,
+            quota=quota,
         )
 
     try:
@@ -753,6 +994,16 @@ def run_delegation(
             "invalid_output" if process_ok else "failed",
             f"Could not read worker response: {exc}",
             process_ok=process_ok, returncode=proc.returncode,
+        )
+
+    # A limit is what ended the run, even when a tool was denied earlier in it.
+    exhausted = None if process_ok and agent_ok else detect_quota(args, stdout_text, stderr_text)
+    if exhausted:
+        message, quota = exhausted
+        return finish(
+            EXIT_QUOTA_EXHAUSTED, "quota_exhausted", message,
+            process_ok=process_ok, returncode=proc.returncode,
+            observed_model=model, warnings=warnings, quota=quota,
         )
 
     if status == "permission_blocked":

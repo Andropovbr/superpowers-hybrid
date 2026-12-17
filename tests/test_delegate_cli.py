@@ -1,5 +1,7 @@
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -8,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -829,6 +832,209 @@ sys.exit({exit_code})
                 code, result = self._run(events)
                 self.assertEqual((code, result["status"]), (self.mod.EXIT_INVALID_OUTPUT, "invalid_output"))
                 self.assertTrue(result["error"])
+
+
+QUOTA_FIXTURES = REPO_ROOT / "tests" / "fixtures" / "quota"
+
+
+class DelegateCliQuotaTests(unittest.TestCase):
+    """Fixtures were captured at 08:42:55 local time (America/Sao_Paulo)."""
+
+    NOW = datetime(2026, 12, 17, 11, 42, 55, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.mod = load_delegate_cli()
+        self.mod._utc_now = lambda: self.NOW
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "prompt.md").write_text("Review.", encoding="utf-8")
+        self.output_file = self.root / "out.md"
+        self._set_timezone("America/Sao_Paulo")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _set_timezone(self, name: str) -> None:
+        previous = os.environ.get("TZ")
+
+        def restore():
+            if previous is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous
+            time.tzset()
+
+        self.addCleanup(restore)
+        os.environ["TZ"] = name
+        time.tzset()
+
+    def _run(self, harness: str, stdout: str, *, exit_code: int = 1, stderr: str = "", response: str = "", extra=()):
+        stub = self.root / f"fake_{harness}"
+        stub.write_text(f"""#!{sys.executable}
+import sys
+from pathlib import Path
+if {harness!r} != "agy":
+    sys.stdin.read()
+if {response!r}:
+    Path({str(self.output_file)!r}).write_text({response!r}, encoding="utf-8")
+sys.stdout.write({stdout!r})
+sys.stderr.write({stderr!r})
+sys.exit({exit_code})
+""", encoding="utf-8")
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        argv = [
+            "--harness", harness, "--model", "stub-model", "--access", "read-only", "--cwd", str(self.root),
+            "--prompt-file", str(self.root / "prompt.md"), "--output-file", str(self.output_file),
+            "--log-file", str(self.root / "raw.log"), "--timeout", "10", *extra,
+        ]
+        env = {"PATH": os.environ.get("PATH", ""), f"SUPERPOWERS_HYBRID_{harness.upper()}_BIN": str(stub)}
+        return self.mod.run_delegation(argv, env=env)
+
+    def _fixture(self, name: str) -> str:
+        return next(QUOTA_FIXTURES.glob(f"{name}.json*")).read_text(encoding="utf-8")
+
+    def _assert_quota(self, outcome, kind, scope, reset_at, retry_after, *, estimated=False):
+        code, result = outcome
+        self.assertEqual((code, result["status"]), (8, "quota_exhausted"), result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["agent_response_ok"])
+        self.assertEqual(
+            {key: result[key] for key in
+             ("quota_kind", "quota_scope", "reset_at", "retry_after", "retry_after_estimated")},
+            {"quota_kind": kind, "quota_scope": scope, "reset_at": reset_at,
+             "retry_after": retry_after, "retry_after_estimated": estimated},
+        )
+
+    def test_captured_limits_are_classified_with_their_reset(self):
+        hour, day = 3600, 86400
+        cases = {
+            "claude-usage-limit": ("usage_limit", "account", "2026-12-17T13:42:55Z", 2 * hour),
+            "claude-weekly": ("usage_limit", "account", "2026-12-20T11:42:55Z", 3 * day),
+            "claude-opus": ("usage_limit", "model:opus", "2026-12-20T11:42:55Z", 3 * day),
+            # Codex prints whole minutes, so the parsed reset loses the seconds.
+            "codex-usage-limit": ("usage_limit", "account", "2026-12-17T13:42:00Z", 2 * hour - 55),
+            "codex-days": ("usage_limit", "account", "2026-12-20T11:42:00Z", 3 * day - 55),
+            "codex-model": ("usage_limit", "model:Spark", "2026-12-17T13:42:00Z", 2 * hour - 55),
+            "codex-rate": ("rate_limit", "account", "2026-12-17T11:43:18Z", 23),
+            "agy-unverified-usage-limit": ("usage_limit", "account", "2026-12-17T16:22:57Z", 16802),
+            "agy-unverified-rate-limit": ("rate_limit", "account", "2026-12-17T11:43:08Z", 13),
+        }
+        for name, expected in cases.items():
+            with self.subTest(fixture=name):
+                self._assert_quota(self._run(name.split("-")[0], self._fixture(name)), *expected)
+
+    def test_limits_without_a_reset_use_configurable_estimates(self):
+        cases = {
+            "claude-throttle": ("rate_limit", 60), "claude-overloaded": ("rate_limit", 60),
+            "codex-overloaded": ("rate_limit", 60), "codex-quota": ("usage_limit", 3600),
+        }
+        for name, (kind, seconds) in cases.items():
+            with self.subTest(fixture=name):
+                outcome = self._run(name.split("-")[0], self._fixture(name))
+                self.assertEqual(outcome[1]["retry_after"], seconds)
+                self.assertTrue(outcome[1]["retry_after_estimated"])
+                self.assertEqual(outcome[1]["quota_kind"], kind)
+        flags = ("--quota-cooldown", "120", "--rate-limit-wait", "5")
+        self._assert_quota(
+            self._run("codex", self._fixture("codex-quota"), extra=flags),
+            "usage_limit", "account", "2026-12-17T11:44:55Z", 120, estimated=True)
+        self._assert_quota(
+            self._run("claude", self._fixture("claude-throttle"), extra=flags),
+            "rate_limit", "account", "2026-12-17T11:43:00Z", 5, estimated=True)
+
+    def test_quota_error_is_the_cli_message_not_an_unrelated_stderr_hint(self):
+        _, result = self._run("codex", self._fixture("codex-usage-limit"), stderr="- To disable approval prompts\n")
+        self.assertTrue(result["error"].startswith("You\u2019ve hit your usage limit."))
+        self.assertEqual(result["exit_code"], 1)
+
+    def test_reset_text_without_timezone_is_local_and_rolls_over(self):
+        cases = {
+            "try again at 9:00 AM.": "2026-12-17T12:00:00Z",
+            "try again at 8:00 AM.": "2026-12-18T11:00:00Z",       # already passed: tomorrow
+            "try again at 8:42 AM.": "2026-12-17T11:43:00Z",       # current minute, truncated
+            "try again at 12:05 AM.": "2026-12-18T03:05:00Z",
+            "resets 3pm (UTC)": "2026-12-17T15:00:00Z",
+            "resets Mon 12:00am": "2026-12-21T03:00:00Z",
+            "resets Jan 2, 8am (America/Sao_Paulo)": "2027-01-02T11:00:00Z",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                found = self.mod.parse_reset_time(text, self.NOW)
+                self.assertIsNotNone(found)
+                self.assertEqual(self.mod._format_utc(found), expected)
+
+    def test_unreadable_reset_text_is_not_guessed(self):
+        for text in ("try again later.", "resets soon", "resets 25:99pm", "resets 3pm (Mars/Base)",
+                     "try again at Dec 1st, 2026 9:00 AM.", "resets Feb 30, 8am (UTC)"):
+            with self.subTest(text=text):
+                self.assertIsNone(self.mod.parse_reset_time(text, self.NOW))
+
+    def test_text_from_files_and_model_never_triggers_quota(self):
+        words = "You\u2019ve hit your usage limit. 429 RESOURCE_EXHAUSTED quota reached, try again at 10:42 AM."
+        codex = [
+            {"type": "item.completed", "item": {"id": "1", "type": "command_execution", "status": "completed",
+                                                "aggregated_output": words, "exit_code": 0}},
+            {"type": "item.completed", "item": {"id": "2", "type": "agent_message", "text": words}},
+        ]
+        claude = [CLAUDE_INIT, claude_tool_result(words, is_error=False), claude_tool_result(words, is_error=True),
+                  {"type": "assistant", "message": {"model": "m", "content": [{"type": "text", "text": words}]}}]
+        lines = lambda events: "".join(json.dumps(event) + "\n" for event in events)
+        allowed = {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour"}}
+
+        successes = {
+            "codex": lines([*codex, {"type": "turn.completed"}]),
+            "claude": lines([*claude, allowed, {**CLAUDE_RESULT, "result": words}]),
+            "agy": json.dumps({"status": "SUCCESS", "response": words}),
+        }
+        for harness, stdout in successes.items():
+            with self.subTest(harness=harness, outcome="success"):
+                code, result = self._run(harness, stdout, exit_code=0, response=words)
+                self.assertEqual((code, result["status"]), (0, "completed"), result)
+                self.assertIsNone(result["quota_kind"])
+                self.assertIsNone(result["retry_after"])
+
+        failures = {
+            "codex": lines([*codex, {"type": "turn.failed", "error": {"message": "model rejected"}}]),
+            "claude": lines([*claude, allowed, {**CLAUDE_RESULT, "is_error": True, "api_error_status": 500,
+                                                "terminal_reason": "api_error", "result": "API Error: 500"}]),
+            "agy": json.dumps({"status": "ERROR", "response": words, "error": "invalid model selection"}),
+        }
+        for harness, stdout in failures.items():
+            with self.subTest(harness=harness, outcome="failure"):
+                code, result = self._run(harness, stdout)
+                self.assertEqual((code, result["status"]), (1, "failed"), result)
+                self.assertIsNone(result["quota_kind"])
+
+    def test_recovered_codex_retry_error_is_not_quota(self):
+        events = [{"type": "error", "message": "exceeded retry limit, last status: 429 Too Many Requests"},
+                  {"type": "turn.completed"}]
+        _, result = self._run("codex", "\n".join(map(json.dumps, events)), exit_code=0, response="answer")
+        self.assertNotEqual(result["status"], "quota_exhausted")
+
+    def test_codex_high_demand_is_a_temporary_limit(self):
+        message = "We\u2019re currently experiencing high demand, which may cause temporary errors."
+        event = json.dumps({"type": "turn.failed", "error": {"message": message}})
+        _, result = self._run("codex", event)
+        self.assertEqual((result["status"], result["quota_kind"]), ("quota_exhausted", "rate_limit"))
+
+    def test_disk_quota_error_is_not_account_quota(self):
+        payload = json.dumps({"status": "ERROR", "response": "", "error": "write out.txt: disk quota exceeded"})
+        self.assertEqual(self._run("agy", payload)[1]["status"], "failed")
+
+    def test_quota_after_a_denied_tool_keeps_the_warning(self):
+        lines = self._fixture("claude-usage-limit").splitlines()
+        result = json.loads(lines[-1])
+        result["permission_denials"] = [{"tool_name": "Read", "tool_input": {"file_path": "/etc/x"}}]
+        code, envelope = self._run("claude", "\n".join([*lines[:-1], json.dumps(result)]))
+        self.assertEqual((code, envelope["status"]), (8, "quota_exhausted"))
+        self.assertEqual(envelope["permission_warnings"], ["Claude denied Read (/etc/x)."])
+
+    def test_invalid_quota_durations_are_rejected(self):
+        for flag in ("--quota-cooldown", "--rate-limit-wait"):
+            for value in ("-1", "nan", "inf"):
+                with self.subTest(flag=flag, value=value), contextlib.redirect_stderr(io.StringIO()):
+                    code, result = self._run("codex", "", extra=(flag, value))
+                    self.assertEqual((code, result["status"]), (2, "invalid_args"))
 
 
 if __name__ == "__main__":

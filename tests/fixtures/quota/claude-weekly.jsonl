@@ -1,0 +1,4 @@
+{"type": "system", "subtype": "init", "model": "example-model", "tools": ["Read"], "permissionMode": "default"}
+{"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1797766975, "rateLimitType": "seven_day", "overageStatus": "rejected", "isUsingOverage": false}}
+{"type": "assistant", "error": "rate_limit", "is_api_error_message": true, "api_error_status": 429, "api_error_type": "rate_limit_error", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "You've hit your limit · resets Dec 20, 8:42am (America/Sao_Paulo)"}]}}
+{"type": "result", "subtype": "success", "is_error": true, "api_error_status": 429, "api_error_type": "rate_limit_error", "terminal_reason": "api_error", "result": "You've hit your limit · resets Dec 20, 8:42am (America/Sao_Paulo)", "num_turns": 1, "permission_denials": []}

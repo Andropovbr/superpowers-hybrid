@@ -1,0 +1,1 @@
+{"conversation_id": "", "status": "ERROR", "response": "", "error": "RESOURCE_EXHAUSTED (code 429): Individual quota reached. reason: QUOTA_EXHAUSTED quotaResetTimeStamp: 2026-12-17T16:22:57Z", "duration_seconds": 1, "num_turns": 0}

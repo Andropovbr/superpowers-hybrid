@@ -21,13 +21,15 @@ API with a temporary HOME and fake keys. No model was called.
   - On a simulated OAuth plan limit, `status` is `rejected`. Successful live runs
     emit it with `allowed`, so its presence alone does not mean a limit. With an API
     key the event did not appear.
+  - A temporary throttle also emits `status: "rejected"`, but without `rateLimitType`
+    or `resetsAt`. Only `rejected` with `rateLimitType` means a plan limit.
 - **Codex (`exec --json`)** exits `1` and emits `error` then `turn.failed`, each
   with only a message. Plan limit: `You’ve hit your usage limit. ... try again at
   10:22 AM.` (typographic apostrophe, local time, no timezone; other days include
   the date). Exhausted 429 retries: `exceeded retry limit, last status: 429 Too
   Many Requests`.
-- `delegate-cli` currently reports the Codex plan limit as `failed`, with the last
-  stderr line as `error`. That line is an unrelated approval hint.
+  - A limit tied to one model reads `You’ve hit your usage limit for <name>. Switch
+    to another model now`. The 429 variant can include `Try again at <UTC time>`.
 - **agy:** the quota error envelope is **unverified**. A fake `GEMINI_API_KEY`
   with `GOOGLE_GEMINI_BASE_URL` did not work: the CLI still asked for login.
   `agy usage --json` makes no model call and returns

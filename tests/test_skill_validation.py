@@ -157,6 +157,15 @@ class SkillValidationTests(unittest.TestCase):
         self.assertIn("`socat`", contract)
         self.assertNotIn("no `claude` target", " ".join(SKILL_MD.read_text(encoding="utf-8").split()))
 
+    def test_quota_status_is_documented_and_still_stops_at_gate_three(self):
+        contract = (SKILL_DIR / "references" / "cli-contract.md").read_text(encoding="utf-8")
+        row = next(line for line in contract.splitlines() if line.startswith("| `quota_exhausted`"))
+        self.assertIn("`8`", row)
+        self.assertIn("Gate 3", row)
+        for field in ("quota_kind", "quota_scope", "reset_at", "retry_after", "retry_after_estimated"):
+            self.assertIn(f'"{field}"', contract)
+        self.assertIn("`quota_exhausted`", self._section(ROUTING_MD, "Gate 3"))
+
     def test_claude_model_discovery_uses_aliases_and_marks_full_ids_unverified(self):
         section = self._section(ROUTING_MD, "1. Dynamic Model Discovery")
         claude = section.split("**Claude models:**", 1)[1].split("- **", 1)[0]

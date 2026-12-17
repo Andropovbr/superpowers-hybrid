@@ -1,0 +1,4 @@
+{"type": "system", "subtype": "init", "model": "example-model", "tools": ["Read"], "permissionMode": "default"}
+{"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "isUsingOverage": false}}
+{"type": "assistant", "error": "rate_limit", "is_api_error_message": true, "api_error_status": 429, "api_error_type": "rate_limit_error", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "API Error: Server is temporarily limiting requests (not your usage limit) · This request would exceed your rate limit."}]}}
+{"type": "result", "subtype": "success", "is_error": true, "api_error_status": 429, "api_error_type": "rate_limit_error", "terminal_reason": "api_error", "result": "API Error: Server is temporarily limiting requests (not your usage limit) · This request would exceed your rate limit.", "num_turns": 1, "permission_denials": []}

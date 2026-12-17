@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"01a283d0-03ce-7190-9e07-518f04d40b6b"}
+{"type":"turn.started"}
+{"type":"error","message":"Quota exceeded. Check your plan and billing details."}
+{"type":"turn.failed","error":{"message":"Quota exceeded. Check your plan and billing details."}}

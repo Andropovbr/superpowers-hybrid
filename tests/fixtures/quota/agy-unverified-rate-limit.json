@@ -1,0 +1,1 @@
+{"conversation_id": "", "status": "ERROR", "response": "", "error": "RESOURCE_EXHAUSTED (code 429): RATE_LIMIT_EXCEEDED retryDelay: 12.5s", "duration_seconds": 1, "num_turns": 0}

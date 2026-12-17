@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"01a283d0-007e-78d3-a2f6-41a6d2ad9619"}
+{"type":"turn.started"}
+{"type":"error","message":"You’ve hit your usage limit for Spark. Switch to another model now, or try again at 10:42 AM."}
+{"type":"turn.failed","error":{"message":"You’ve hit your usage limit for Spark. Switch to another model now, or try again at 10:42 AM."}}

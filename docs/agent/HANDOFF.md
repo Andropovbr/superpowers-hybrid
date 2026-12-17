@@ -8,7 +8,9 @@ human approval after each phase.
 - **Phase 1 (Claude as controller):** done. Decisions are in `DECISIONS.md`.
 - **Phase 2 (`--harness claude` worker):** done, tested offline and with the real CLI
   against a fake loopback API. The live smoke test passed in both modes.
-- **Next:** Phase 3 (`quota_exhausted`), awaiting approval.
+- **Phase 3 (`quota_exhausted`):** done, with fixtures captured from the real Claude
+  and Codex CLIs on loopback. It still stops at Gate 3; there is no fallback yet.
+- **Next:** Phase 4 (`delegate-chain` and cooldown), awaiting approval.
 
 Open points:
 

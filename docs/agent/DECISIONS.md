@@ -22,12 +22,18 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
 - `delegate-cli` removes `CLAUDE_CODE_RETRY_WATCHDOG` from the worker environment
   because it waits for a usage limit to reset instead of reporting it.
 
+## Implemented (phase 3)
+
+- `quota_exhausted` (exit 8) carries `quota_kind`: `usage_limit` or `rate_limit`. A
+  reset time without a timezone is local time, plus one day if it has passed. If it
+  cannot be read, a configurable default is used with `retry_after_estimated: true`.
+- Detection reads only failure messages and limit events written by the CLI. The agy
+  patterns are marked unverified.
+- A limit takes precedence over an earlier tool denial because it ended the run. The
+  denial stays in `permission_warnings`.
+
 ## Pending implementation
 
-- **Phase 3:** `quota_exhausted` (exit 8) carries `quota_kind`: `usage_limit` or
-  `rate_limit`. A reset time without a timezone is local time, plus one day if it
-  has passed. If it cannot be read, use a configurable default cooldown and set
-  `retry_after_estimated: true`. The agy patterns are marked unverified.
 - **Phase 4:**
   - `usage_limit`: cooldown until reset, then fallback.
   - `rate_limit` or overload: wait `retry_after` or 60 s (configurable), retry the

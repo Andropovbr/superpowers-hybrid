@@ -62,9 +62,30 @@ Notes:
   "permission_warnings": [],
   "output_file": "...",
   "log_file": "...",
-  "error": null
+  "error": null,
+  "quota_kind": null,
+  "quota_scope": null,
+  "reset_at": null,
+  "retry_after": null,
+  "retry_after_estimated": false
 }
 ```
+
+The quota fields are set only with `quota_exhausted`:
+
+- `quota_kind`: `usage_limit` (a plan window, credit, or spend limit) or `rate_limit`
+  (a temporary throttle or overload).
+- `quota_scope`: `account`, or `model:<name>` when the CLI names the limited model or
+  family.
+- `reset_at` (UTC) and `retry_after` (seconds): the reset reported by the CLI. A time
+  without a timezone is read as local time, on the next day if it has passed.
+- `retry_after_estimated`: `true` when no reset time could be read. The estimate comes
+  from `--quota-cooldown` (default 3600 seconds) for `usage_limit` or
+  `--rate-limit-wait` (default 60 seconds) for `rate_limit`.
+
+Detection reads only the failure message or limit event written by the CLI. The `agy`
+patterns are **unverified**: they come from strings in its binary, so an `agy` quota
+failure can still appear as `failed`.
 
 ## Status Handling
 
@@ -72,6 +93,7 @@ Notes:
 | :--- | :---: | :--- |
 | `completed` (`ok: true`) | `0` | Read `--output-file`. For implementation, verify the report, worktree diff and tests before the controller stages and commits the changes. |
 | `permission_blocked` | `6` | Stop at Gate 3. Report `permission_warnings` and `--log-file`; note that `agy -p` soft-denies tools with exit `0`. |
+| `quota_exhausted` | `8` | Stop at Gate 3. Report `quota_kind`, `quota_scope`, `reset_at`, and whether the time is estimated. A writing worker may have left partial edits. |
 | `invalid_output` | `7` | Stop at Gate 3. Do not treat `process_ok: true` as success; inspect `error` and `--log-file`. |
 | `timeout` | `5` | Stop at Gate 3. The adapter sent termination to the original child process group and bounded the wait for its output. |
 | `blocked_recursion` | `3` | Stop at Gate 3. Accidental nested delegation was intercepted. |

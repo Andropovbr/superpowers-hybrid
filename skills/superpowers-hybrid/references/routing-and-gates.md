@@ -78,7 +78,8 @@ Whenever an independent review finishes:
 ### Gate 3 — Failures, Blockers, and Permission Denials
 Stop immediately and report diagnostics (never retry, fallback, or escalate) if:
 - `delegate-cli` returns `ok: false` (`failed`, `timeout`, `permission_blocked`,
-  `blocked_recursion`, `invalid_output`, `missing_binary`, `invalid_args`).
+  `blocked_recursion`, `invalid_output`, `missing_binary`, `invalid_args`,
+  `quota_exhausted`).
 - A worker reports `BLOCKED` or `NEEDS_CONTEXT`.
 - A worker reports `DONE_WITH_CONCERNS` involving correctness or scope ambiguity.
 
