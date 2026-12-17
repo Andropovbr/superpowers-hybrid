@@ -243,6 +243,24 @@ class SkillValidationTests(unittest.TestCase):
             for candidate in chain:
                 self.assertRegex(candidate["model"], r"^<[a-z-]+>$")
 
+    def test_steps_before_the_plan_have_an_ignored_artifact_directory(self):
+        section = self._section(ROUTING_MD, "Steps before the plan exists")
+        for term in ("`.superpowers/hybrid/<date>-<topic>/`", "`.superpowers/hybrid/.gitignore`", "`*`",
+                     "`git status --short`", "Leave the files there"):
+            self.assertIn(term, section)
+        self.assertIn(".superpowers/hybrid/", self._section(ROUTING_MD, "5. Resumption Protocol"))
+        self.assertIn("Steps before the plan exists", " ".join(CONTRACT_MD.read_text(encoding="utf-8").split()))
+
+    def test_dispatch_record_requires_the_routing_line_and_a_closed_status(self):
+        section = self._section(ROUTING_MD, "Background dispatch record")
+        self.assertIn("- routing: <scope> -> <harness> / <model> / <effort> / <access> via <transport>", section)
+        record, show, launch = (section.index(term) for term in (
+            "Add the entry", "Print its `routing` line", "Launch the command"))
+        self.assertLess(record, show)
+        self.assertLess(show, launch)
+        self.assertIn("including a review", section)
+        self.assertIn("`finished`", section)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,8 @@ routing, no Git operations, no ledger reads/writes, no scheduling, and no retrie
 
 Write the filled Superpowers prompt (implementer, reviewer, or phase brief +
 explicit no-subagent/no-recursion clause) to a file under `<workspace>/prompts/`,
-then invoke:
+then invoke the adapter. Before a plan exists, use the directory from "Steps before the
+plan exists" in `routing-and-gates.md` as `<workspace>`.
 
 ```bash
 delegate-cli \

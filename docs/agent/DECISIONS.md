@@ -53,5 +53,7 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
 
 - The controller never falls back by itself. The only exception to the ban lives inside
   `delegate-chain`, so every failure it returns still stops at Gate 3.
+- Delegated steps before the plan use `.superpowers/hybrid/<date>-<topic>/`, ignored by
+  its own `.gitignore`, because `sdd-workspace` requires an existing plan file.
 - Config chains are proposals until approved at Gate 1. The controller then passes them
   as `--candidate`, so a later config edit cannot change the approved route.

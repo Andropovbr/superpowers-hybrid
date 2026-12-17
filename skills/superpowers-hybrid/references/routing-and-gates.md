@@ -158,15 +158,39 @@ by default, the same as the adapter's default `--timeout`. There, start
 the timeout can exceed the foreground limit. `delegate-chain` applies `--timeout` to
 each attempt, so run it in the background: the total can be several times longer.
 
-1. Before launching, add a `Background Dispatch` entry to
-   `<workspace>/hybrid-session.md` with status `running`, the scope, approved route
-   and access, `BASE` when writing, start time, `--timeout`, and the prompt, output,
-   log, and envelope paths. Use new output, log, and envelope files for each dispatch.
-2. Redirect `stdout` to that envelope file, such as
-   `<workspace>/outputs/<step>.json`, so the result survives the session.
-3. Keep one `running` entry per scope and let no other writer use its worktree.
-4. When the command ends, read the envelope and change the status to `finished`
-   before continuing to verification or Gate 3.
+Follow this order for every dispatch, before launching and after it ends:
+
+1. Add the entry below to `<workspace>/hybrid-session.md`, under its own
+   `Background Dispatch: <step>` heading. Every field is required. Use new output, log, and envelope files for each dispatch.
+2. Print its `routing` line in a message to the human.
+3. Launch the command with `stdout` redirected to the envelope file, so the result
+   survives the session.
+4. When the command ends, read the envelope and change the status to `finished` before
+   anything else. This applies to every step, including a review that leads to Gate 2.
+
+```markdown
+- routing: <scope> -> <harness> / <model> / <effort> / <access> via <transport>
+- status: running
+- base: <BASE commit, or "read-only">
+- started: <time>, timeout <seconds>
+- files: <prompt>, <output>, <log>, <envelope>
+```
+
+Keep one `running` entry per scope and let no other writer use its worktree.
+
+### Steps before the plan exists
+
+`sdd-workspace` needs a plan file, so a delegated brainstorm or plan step has no
+Superpowers workspace yet. Until the plan is saved:
+
+1. Use `.superpowers/hybrid/<date>-<topic>/` at the repository root as `<workspace>`,
+   with the same `prompts/`, `outputs/`, `logs/`, and `hybrid-session.md`.
+2. Create `.superpowers/hybrid/.gitignore` containing only `*` if it does not exist, and
+   confirm that `git status --short` does not list the directory. Untracked files would
+   stop a later quota fallback in `workspace-write`.
+3. Once the plan is saved, resolve the Superpowers workspace and continue in its
+   `hybrid-session.md`. Copy the approved routes and decisions, and record the absolute
+   path of the earlier directory. Leave the files there.
 
 ## 4. Three-Level Completion Verification
 
@@ -205,7 +229,8 @@ completion. Evaluate three distinct layers:
 ## 5. Resumption Protocol
 
 When resuming a plan in any supported controller:
-1. Resolve `<workspace>` with Superpowers' `sdd-workspace PLAN_FILE`.
+1. Resolve `<workspace>` with Superpowers' `sdd-workspace PLAN_FILE`. If there is no
+   plan yet, use the matching directory in `.superpowers/hybrid/`.
 2. Read `<workspace>/progress.md` and `git log` to identify already completed
    tasks (`Task <N>: complete ...`) — never redo them.
 3. Read `<workspace>/hybrid-session.md` if present to restore the approved

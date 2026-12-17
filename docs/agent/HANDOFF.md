@@ -13,10 +13,15 @@ human approval after each phase.
 - **Phase 4 (`delegate-chain` and cooldown):** done, tested offline and with the real
   Claude and Codex CLIs on loopback.
 - **Phase 5 (skill, references and README):** done. All phases are complete.
+- **End-to-end test (2026-12-17):** passed with a Claude controller and Codex, agy, and
+  Claude workers on a small real project. Gates 1 and 2 stopped for the human. It exposed
+  three gaps in the skill text, now fixed: no directory for steps before the plan,
+  missing routing lines, and a review record left as `running`.
 - **Next:** the user decides how to integrate the branch.
 
 Open points:
 
 - The agy quota error text is unverified.
-- The skill text, including the quota exception, was not tested with live agents (paid calls need authorization).
+- Not tested with live agents: the three text fixes above, the quota exception, Gate 3,
+  and Codex or agy as controller (paid calls need authorization).
 - The global links were reinstalled on 2026-12-17 and follow this checkout's branch.

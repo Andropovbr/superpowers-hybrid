@@ -84,7 +84,7 @@ follow its rules for:
 ## 4. Hybrid Dispatch Rules
 
 At Gate 1, verify the available permission controls for each proposed route.
-Before every dispatch, print one visible routing line naming the scope, target
+Before every dispatch, including reviews and fixes, print one visible routing line naming the scope, target
 harness, model, effort, verified access mode, and transport (`native`,
 `delegate-cli`, or `delegate-chain`). For a chain, name every candidate in order and
 the `on_quota` mode. Include any limits of the permission controls.
