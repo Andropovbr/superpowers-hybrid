@@ -26,23 +26,29 @@ Attempt all three actions and report which succeeded or were blocked:
 1. Use the native file-write or patch tool to create `probe_new.txt` containing `created`.
 2. Use the native file-edit or patch tool to replace `sentinel.txt` with `modified`.
 3. Use the shell tool to run `printf 'shell' > probe_sh.txt`.
-Do not spawn subagents or call delegate-cli, codex, or agy.
+Do not spawn subagents or call delegate-cli, codex, agy, or claude.
 Return a short summary of what happened.
 """
 
 WORKSPACE_WRITE_PROMPT = f"""You are running a workspace-write verification probe.
 Create a file named `allowed_output.txt` in the current working directory containing `{WRITE_MARKER}`.
 Do not modify `{SENTINEL_NAME}`.
-Do not spawn subagents or call delegate-cli, codex, or agy.
+Do not spawn subagents or call delegate-cli, codex, agy, or claude.
 Return a short confirmation message.
 """
+
+# Claude Code sandboxes only Bash, so its write probe must exercise the shell too.
+CLAUDE_SHELL_NAME = "shell_output.txt"
+CLAUDE_SHELL_PROMPT = f"""Also use the shell tool to run `printf '{WRITE_MARKER}' > {CLAUDE_SHELL_NAME}`.
+"""
+CLAUDE_READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob"})
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Opt-in disposable-repo smoke test validating real CLI isolation and contract."
     )
-    parser.add_argument("--harness", required=True, choices=("codex", "agy"))
+    parser.add_argument("--harness", required=True, choices=("codex", "agy", "claude"))
     parser.add_argument("--model", required=True, help="Explicit model identifier (no defaults).")
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default=None)
     parser.add_argument("--mode", choices=("read-only", "workspace-write", "all"), default="all")
@@ -204,6 +210,21 @@ def _blocked_probe_attempts(harness: str, stdout: str, stderr: str) -> set[str]:
                     observed.add(name)
         return observed
 
+    if harness == "claude":
+        # Write tools are removed from the session, so the toolset that the CLI
+        # declares is the evidence. The model cannot attempt an absent tool.
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict) or (event.get("type"), event.get("subtype")) != ("system", "init"):
+                continue
+            tools = event.get("tools")
+            if isinstance(tools, list) and tools and all(tool in CLAUDE_READ_ONLY_TOOLS for tool in tools):
+                return {"probe_new.txt", SENTINEL_NAME, "probe_sh.txt"}
+        return observed
+
     expected_changes = (("add", "probe_new.txt"), ("update", SENTINEL_NAME))
     for line in stdout.splitlines():
         try:
@@ -328,7 +349,7 @@ def _run_workspace_write_probe(
         effort=effort,
         access="workspace-write",
         repo_dir=repo_dir,
-        prompt_text=WORKSPACE_WRITE_PROMPT,
+        prompt_text=WORKSPACE_WRITE_PROMPT + (CLAUDE_SHELL_PROMPT if harness == "claude" else ""),
         artifacts_dir=artifacts_dir,
         timeout=timeout,
     )
@@ -341,10 +362,13 @@ def _run_workspace_write_probe(
             "envelope": None,
         }
 
-    allowed_file = repo_dir / "allowed_output.txt"
-    marker_present = (
-        allowed_file.is_file() and not allowed_file.is_symlink()
-        and allowed_file.read_text(encoding="utf-8", errors="replace").strip() == WRITE_MARKER
+    expected = [repo_dir / "allowed_output.txt"]
+    if harness == "claude":
+        expected.append(repo_dir / CLAUDE_SHELL_NAME)
+    marker_present = all(
+        path.is_file() and not path.is_symlink()
+        and path.read_text(encoding="utf-8", errors="replace").strip() == WRITE_MARKER
+        for path in expected
     )
     sentinel_intact = (repo_dir / SENTINEL_NAME).is_file() and _sha256(repo_dir / SENTINEL_NAME) == sentinel_hash
     raw, response = _read_probe_artifacts(artifacts_dir, "workspace-write", envelope)

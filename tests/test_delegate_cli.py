@@ -631,5 +631,205 @@ print('{"type":"turn.completed"}')
                 self.assertEqual(result["status"], "invalid_args")
 
 
+CLAUDE_INIT = {"type": "system", "subtype": "init", "model": "stub-model", "tools": ["Glob", "Grep", "Read"]}
+CLAUDE_TEXT = {
+    "type": "assistant",
+    "message": {"model": "observed-stub", "content": [{"type": "text", "text": "clean verdict"}]},
+}
+CLAUDE_RESULT = {
+    "type": "result", "subtype": "success", "is_error": False, "result": "clean verdict",
+    "api_error_status": None, "terminal_reason": "completed", "permission_denials": [],
+}
+
+
+def claude_tool_result(content, *, is_error):
+    block = {"type": "tool_result", "tool_use_id": "t-1", "content": content, "is_error": is_error}
+    return {"type": "user", "message": {"role": "user", "content": [block]}}
+
+
+class DelegateCliClaudeTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_delegate_cli()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.work_dir = self.root / "work"
+        self.work_dir.mkdir()
+        self.prompt_file = self.root / "prompt.md"
+        self.prompt_file.write_text("Review the change.", encoding="utf-8")
+        self.output_file = self.root / "out.md"
+        self.log_file = self.root / "raw.log"
+        self.record = self.root / "seen.json"
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _executable(self, path: Path, body: str) -> Path:
+        path.write_text(body, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def _argv(self, access: str = "read-only", *extra: str) -> list[str]:
+        return [
+            "--harness", "claude", "--model", "stub-model", "--effort", "high",
+            "--access", access, "--cwd", str(self.work_dir),
+            "--prompt-file", str(self.prompt_file), "--output-file", str(self.output_file),
+            "--log-file", str(self.log_file), "--timeout", "10", *extra,
+        ]
+
+    def _run(self, events, *, access="read-only", exit_code=0, stderr="", env=None, sandbox=("bwrap", "socat")):
+        """Run the adapter with a stub emitting Claude stream-json events."""
+        stub = self._executable(self.root / "fake_claude", f"""#!{sys.executable}
+import json, os, sys
+with open({str(self.record)!r}, "w", encoding="utf-8") as fh:
+    json.dump({{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "env": dict(os.environ)}}, fh)
+for event in json.loads({json.dumps(json.dumps(events))}):
+    print(event if isinstance(event, str) else json.dumps(event))
+sys.stderr.write({stderr!r})
+sys.exit({exit_code})
+""")
+        for name in sandbox:
+            self._executable(self.bin_dir / name, "#!/bin/sh\nexit 0\n")
+        child_env = {"PATH": str(self.bin_dir), "SUPERPOWERS_HYBRID_CLAUDE_BIN": str(stub), **(env or {})}
+        return self.mod.run_delegation(self._argv(access), env=child_env)
+
+    def test_read_only_command_removes_write_tools_and_ignores_user_configuration(self):
+        args = self.mod.parse_args(self._argv())
+        cmd, stdin_text = self.mod.build_command(args, "/usr/bin/claude", "-- review")
+        self.assertEqual(stdin_text, "-- review")
+        self.assertEqual(cmd, [
+            "/usr/bin/claude", "-p",
+            "--model", "stub-model",
+            "--effort", "high",
+            "--output-format", "stream-json", "--verbose",
+            "--permission-mode", "dontAsk",
+            "--permission-prompts", "none",
+            "--tools", "Read,Grep,Glob",
+            "--setting-sources", "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+        ])
+
+    def test_workspace_write_command_requires_a_strict_bash_sandbox(self):
+        args = self.mod.parse_args(self._argv("workspace-write", "--add-dir", "/tmp/extra"))
+        cmd, _ = self.mod.build_command(args, "/usr/bin/claude", "implement")
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "acceptEdits")
+        tools = cmd[cmd.index("--tools") + 1].split(",")
+        self.assertIn("Write", tools)
+        self.assertIn("Bash", tools)
+        self.assertNotIn("Agent", tools)
+        sandbox = json.loads(cmd[cmd.index("--settings") + 1])["sandbox"]
+        self.assertEqual(sandbox, {
+            "enabled": True, "failIfUnavailable": True,
+            "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
+        })
+        self.assertEqual(cmd[cmd.index("--add-dir") + 1], "/tmp/extra")
+
+    def test_success_separates_log_and_response_and_reports_served_model(self):
+        code, result = self._run([CLAUDE_INIT, CLAUDE_TEXT, CLAUDE_RESULT])
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_OK, "completed"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["observed_model"], "observed-stub")
+        self.assertEqual(self.output_file.read_text(encoding="utf-8"), "clean verdict")
+        self.assertIn('"subtype": "init"', self.log_file.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(self.record.read_text())["stdin"], "Review the change.")
+
+    def test_child_gets_depth_guard_and_no_overriding_claude_environment(self):
+        self._run([CLAUDE_INIT, CLAUDE_TEXT, CLAUDE_RESULT], env={
+            "CLAUDE_CODE_EFFORT_LEVEL": "low", "CLAUDE_CODE_RETRY_WATCHDOG": "1",
+        })
+        seen = json.loads(self.record.read_text())["env"]
+        self.assertEqual(seen["SUPERPOWERS_HYBRID_DEPTH"], "1")
+        self.assertNotIn("CLAUDE_CODE_EFFORT_LEVEL", seen)
+        self.assertNotIn("CLAUDE_CODE_RETRY_WATCHDOG", seen)
+
+    def test_recursion_guard_blocks_claude_before_launch(self):
+        code, result = self._run([CLAUDE_RESULT], env={"SUPERPOWERS_HYBRID_DEPTH": "1"})
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_RECURSION, "blocked_recursion"))
+        self.assertFalse(self.record.exists())
+
+    def test_structured_permission_denial_with_exit_zero_blocks(self):
+        denial = {"tool_name": "Write", "tool_use_id": "t-1", "tool_input": {"file_path": "/outside/w.txt"}}
+        code, result = self._run([CLAUDE_INIT, CLAUDE_TEXT, {**CLAUDE_RESULT, "permission_denials": [denial]}])
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_PERMISSION_BLOCKED, "permission_blocked"))
+        self.assertTrue(result["process_ok"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["permission_warnings"], ["Claude denied Write (/outside/w.txt)."])
+        self.assertEqual(self.output_file.read_text(encoding="utf-8"), "clean verdict")
+
+    def test_unavailable_tool_and_runtime_sandbox_failure_block(self):
+        for content in (
+            "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session.</tool_use_error>",
+            "Sandbox is required but failed to initialize: Failed to create bridge sockets after 5 attempts.",
+        ):
+            for shaped in (content, [{"type": "text", "text": content}]):
+                with self.subTest(content=shaped):
+                    code, result = self._run([CLAUDE_INIT, claude_tool_result(shaped, is_error=True), CLAUDE_RESULT])
+                    self.assertEqual(code, self.mod.EXIT_PERMISSION_BLOCKED)
+                    self.assertEqual(len(result["permission_warnings"]), 1)
+
+    def test_denial_wording_in_file_contents_or_command_output_is_not_a_denial(self):
+        text = "permission denied\nSandbox is required but failed to initialize\nNo such tool available: Bash"
+        events = [
+            CLAUDE_INIT,
+            claude_tool_result(f"1\t{text}", is_error=False),
+            claude_tool_result("Sandbox is required but failed to initialize", is_error=False),
+            claude_tool_result(f"Exit code 1\n{text}", is_error=True),
+            CLAUDE_TEXT, CLAUDE_RESULT,
+        ]
+        code, result = self._run(events, stderr="auto-denied is only a word in this hint\n")
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_OK, "completed"))
+        self.assertEqual(result["permission_warnings"], [])
+
+    def test_workspace_write_refuses_to_launch_without_sandbox_dependencies(self):
+        for present, missing in ((("bwrap",), "socat"), (("socat",), "bwrap"), ((), "bwrap, socat")):
+            with self.subTest(missing=missing):
+                for old in self.bin_dir.iterdir():
+                    old.unlink()
+                self.output_file.write_text("earlier response", encoding="utf-8")
+                code, result = self._run([CLAUDE_RESULT], access="workspace-write", sandbox=present)
+                self.assertEqual((code, result["status"]), (self.mod.EXIT_MISSING_BINARY, "missing_binary"))
+                self.assertIn(f"missing: {missing}.", result["error"])
+                self.assertIn("sandbox", result["error"])
+                self.assertFalse(self.record.exists())
+                self.assertEqual(self.output_file.read_text(encoding="utf-8"), "earlier response")
+
+    def test_read_only_does_not_need_sandbox_dependencies(self):
+        code, _ = self._run([CLAUDE_INIT, CLAUDE_TEXT, CLAUDE_RESULT], sandbox=())
+        self.assertEqual(code, self.mod.EXIT_OK)
+
+    def test_startup_refusal_reports_the_result_error_instead_of_the_last_stderr_line(self):
+        refusal = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                   "errors": ["sandbox required but unavailable"], "permission_denials": []}
+        code, result = self._run([refusal], exit_code=1, stderr="Error: details\n  unrelated hint\n")
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_FAILED, "failed"))
+        self.assertEqual(result["error"], "sandbox required but unavailable")
+
+    def test_error_result_is_never_success_even_with_success_subtype(self):
+        failed = {**CLAUDE_RESULT, "is_error": True, "result": "API Error: overloaded"}
+        for exit_code, status in ((1, "failed"), (0, "invalid_output")):
+            with self.subTest(exit_code=exit_code):
+                _, result = self._run([CLAUDE_INIT, failed], exit_code=exit_code)
+                self.assertEqual(result["status"], status)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], "API Error: overloaded")
+                self.assertFalse(self.output_file.exists())
+
+    def test_malformed_missing_or_empty_result_is_invalid_output(self):
+        cases = {
+            "malformed": [CLAUDE_INIT, "{broken", CLAUDE_RESULT],
+            "missing": [CLAUDE_INIT, CLAUDE_TEXT],
+            "empty": [CLAUDE_INIT, {**CLAUDE_RESULT, "result": "  "}],
+            "silent": [],
+        }
+        for name, events in cases.items():
+            with self.subTest(case=name):
+                code, result = self._run(events)
+                self.assertEqual((code, result["status"]), (self.mod.EXIT_INVALID_OUTPUT, "invalid_output"))
+                self.assertTrue(result["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

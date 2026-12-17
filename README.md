@@ -2,8 +2,7 @@
 
 Minimal, globally installable complementary layer over **Superpowers** enabling
 human-gated delegation between **Codex**, **Antigravity (`agy`)**, and
-**Claude Code** on Linux/WSL. Any of the three can be the controller. `delegate-cli`
-currently launches Codex and Antigravity workers.
+**Claude Code** on Linux/WSL. Any of the three can be the controller or a worker.
 
 Superpowers remains completely untouched and continues to own brainstorming,
 planning, git worktrees, TDD, briefs, review packages, verification, and the
@@ -78,12 +77,15 @@ disposable `/tmp` Git repository (requires an explicit `--model` argument):
 ```bash
 python3 scripts/smoke_test.py --harness agy --model <model-id> --mode all
 python3 scripts/smoke_test.py --harness codex --model <model-id> --mode all
+python3 scripts/smoke_test.py --harness claude --model <alias-or-model-id> --mode all
 ```
 
 Use `--keep-temp` to retain the disposable repositories and raw logs for
 inspection. A read-only result is inconclusive if the log lacks tool evidence
 for any of the three blocked writes. Both failed and inconclusive probes make the
-command exit nonzero. Validate Antigravity's rule precedence with
+command exit nonzero. For Claude Code, the evidence is the read-only toolset that the
+CLI declares, because the write tools are removed. Its write probe also checks a
+sandboxed shell write and needs `bubblewrap` and `socat`. Validate Antigravity's rule precedence with
 `toolPermission: "always-proceed"` in an isolated CLI profile with credentials
 available.
 
@@ -119,6 +121,8 @@ operation that still lacks evidence remains inconclusive.
 - Antigravity `read-only` isolation relies on ephemeral `--settings` deny rules
   (`write_file(*)`, `command(*)`, `mcp(*)`) plus `--sandbox`, not an OS
   read-only mount; always confirm behavior with `scripts/smoke_test.py`.
+- Claude Code `read-only` is enforced by the CLI's toolset and permission mode. With
+  `workspace-write`, the OS sandbox covers Bash but not the `Edit` and `Write` tools.
 - The smoke test exercises file writes in a disposable repository. Hybrid
   implementers leave Git metadata writes to the controller.
 - Timeout cleanup covers the original subprocess group. Descendants that move

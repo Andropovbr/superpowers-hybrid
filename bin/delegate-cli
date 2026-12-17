@@ -27,14 +27,27 @@ EXIT_PERMISSION_BLOCKED = 6
 EXIT_INVALID_OUTPUT = 7
 
 DEPTH_ENV_VAR = "SUPERPOWERS_HYBRID_DEPTH"
-VALID_HARNESSES = ("codex", "agy")
+VALID_HARNESSES = ("codex", "agy", "claude")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_ACCESS = ("read-only", "workspace-write")
 
 BINARY_ENV_OVERRIDES = {
     "codex": "SUPERPOWERS_HYBRID_CODEX_BIN",
     "agy": "SUPERPOWERS_HYBRID_AGY_BIN",
+    "claude": "SUPERPOWERS_HYBRID_CLAUDE_BIN",
 }
+
+CLAUDE_TOOLS = {
+    "read-only": "Read,Grep,Glob",
+    "workspace-write": "Read,Grep,Glob,Edit,Write,NotebookEdit,Bash",
+}
+CLAUDE_PERMISSION_MODES = {"read-only": "dontAsk", "workspace-write": "acceptEdits"}
+CLAUDE_SANDBOX_BINARIES = ("bwrap", "socat")
+# Anchored because a failed tool result can also carry arbitrary command output.
+# Claude Code prefixes that output with "Exit code N".
+CLAUDE_BLOCKED_TOOL_RESULT = re.compile(
+    r"(?:<tool_use_error>Error: No such tool available: |Sandbox is required\b)"
+)
 
 PERMISSION_WARNING_PATTERNS = (
     re.compile(r"soft-denied", re.IGNORECASE),
@@ -54,7 +67,7 @@ CODEX_ERROR_EVENT_TYPES = frozenset({"error", "turn.failed", "response.failed"})
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="delegate-cli",
-        description="Stateless CLI invocation adapter for codex exec and agy -p.",
+        description="Stateless CLI invocation adapter for codex exec, agy -p, and claude -p.",
     )
     parser.add_argument("--harness", required=True, choices=VALID_HARNESSES)
     parser.add_argument("--model", required=True)
@@ -117,6 +130,18 @@ def build_agy_settings(access: str) -> dict:
     raise ValueError(f"Unsupported access mode: {access}")
 
 
+def build_claude_settings() -> dict:
+    """Sandbox Bash strictly. Edit and Write are governed by the permission mode."""
+    return {
+        "sandbox": {
+            "enabled": True,
+            "failIfUnavailable": True,
+            "autoAllowBashIfSandboxed": True,
+            "allowUnsandboxedCommands": False,
+        }
+    }
+
+
 def build_command(
     args: argparse.Namespace,
     binary: str,
@@ -175,7 +200,58 @@ def build_command(
             cmd.extend(["--add-dir", extra_dir])
         return cmd, None
 
+    if args.harness == "claude":
+        cmd = [
+            binary,
+            "-p",
+            "--model",
+            args.model,
+        ]
+        if args.effort:
+            cmd.extend(["--effort", args.effort])
+        cmd.extend(
+            [
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--permission-mode",
+                CLAUDE_PERMISSION_MODES[args.access],
+                "--permission-prompts",
+                "none",
+                "--tools",
+                CLAUDE_TOOLS[args.access],
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-session-persistence",
+            ]
+        )
+        if args.access == "workspace-write":
+            cmd.extend(["--settings", json.dumps(build_claude_settings(), separators=(",", ":"))])
+        for extra_dir in args.add_dir:
+            cmd.extend(["--add-dir", extra_dir])
+        return cmd, prompt_text
+
     raise ValueError(f"Unsupported harness: {args.harness}")
+
+
+def build_child_env(args: argparse.Namespace, env: Mapping[str, str], depth: int) -> dict[str, str]:
+    child_env = dict(env)
+    child_env[DEPTH_ENV_VAR] = str(depth + 1)
+    if args.harness == "claude":
+        # The watchdog waits for a usage limit to reset instead of reporting it.
+        child_env.pop("CLAUDE_CODE_RETRY_WATCHDOG", None)
+        if args.effort:
+            # This variable takes precedence over --effort.
+            child_env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
+    return child_env
+
+
+def missing_sandbox_binaries(args: argparse.Namespace, env: Mapping[str, str]) -> list[str]:
+    if args.harness != "claude" or args.access != "workspace-write":
+        return []
+    return [name for name in CLAUDE_SANDBOX_BINARIES if not shutil.which(name, path=env.get("PATH", ""))]
 
 
 def resolve_binary(harness: str, env: Mapping[str, str]) -> str | None:
@@ -322,6 +398,105 @@ def parse_codex_output(
         return False, "invalid_output", None, observed_model, warnings, "codex wrote empty --output-file."
 
     return True, "completed", content, observed_model, warnings, None
+
+
+def _claude_content_blocks(event: dict) -> list[dict]:
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
+def _claude_blocked_tool_results(event: dict) -> list[str]:
+    """Return tool calls refused by Claude Code itself, not errors printed by a command."""
+    blocked: list[str] = []
+    for block in _claude_content_blocks(event):
+        if block.get("type") != "tool_result" or block.get("is_error") is not True:
+            continue
+        content = block.get("content")
+        if isinstance(content, list):
+            content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+        if isinstance(content, str) and CLAUDE_BLOCKED_TOOL_RESULT.match(content):
+            blocked.append(content.splitlines()[0])
+    return blocked
+
+
+def _claude_denials(result: dict) -> list[str]:
+    denials = result.get("permission_denials")
+    warnings: list[str] = []
+    for denial in denials if isinstance(denials, list) else []:
+        if not isinstance(denial, dict):
+            denial = {}
+        tool_input = denial.get("tool_input")
+        if not isinstance(tool_input, dict):
+            tool_input = {}
+        target = tool_input.get("file_path") or tool_input.get("command") or "no target reported"
+        warnings.append(f"Claude denied {denial.get('tool_name', 'unknown tool')} ({target}).")
+    return warnings
+
+
+def parse_claude_output(
+    stdout_text: str,
+) -> tuple[bool, str, str | None, str | None, list[str], str | None]:
+    """Return (agent_response_ok, status, clean_response, observed_model, permission_warnings, error)."""
+    warnings: list[str] = []
+    stream_errors: list[str] = []
+    observed_model: str | None = None
+    result: dict | None = None
+
+    for line_number, line in enumerate(stdout_text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            stream_errors.append(f"Malformed Claude stream JSON at line {line_number}.")
+            continue
+        if not isinstance(event, dict):
+            stream_errors.append(f"Invalid Claude event at line {line_number}.")
+            continue
+        ev_type = event.get("type")
+        if ev_type == "system" and event.get("subtype") == "init" and isinstance(event.get("model"), str):
+            observed_model = observed_model or event["model"]
+        elif ev_type == "assistant" and isinstance(event.get("message"), dict):
+            # The response names the model that served it. Local errors use "<synthetic>".
+            model = event["message"].get("model")
+            if isinstance(model, str) and model != "<synthetic>":
+                observed_model = model
+        elif ev_type == "user":
+            warnings.extend(_claude_blocked_tool_results(event))
+        elif ev_type == "result":
+            result = event
+
+    if result is not None:
+        warnings.extend(_claude_denials(result))
+    text = result.get("result") if result is not None else None
+    response = text if isinstance(text, str) and text.strip() else None
+
+    if warnings:
+        return (
+            False,
+            "permission_blocked",
+            response,
+            observed_model,
+            warnings,
+            "One or more tool actions were denied or unavailable in headless Claude Code.",
+        )
+
+    # An API error still reports subtype "success", so is_error decides.
+    if result is not None and (result.get("is_error") is not False or result.get("subtype") != "success"):
+        errors = result.get("errors")
+        details = "; ".join(str(item) for item in errors) if isinstance(errors, list) else ""
+        error = response or details or f"Claude ended with subtype {result.get('subtype')!r}."
+        return False, "failed", None, observed_model, warnings, error
+
+    if stream_errors:
+        return False, "invalid_output", None, observed_model, warnings, "; ".join(stream_errors)
+    if result is None:
+        return False, "invalid_output", None, observed_model, warnings, "Missing Claude result event."
+    if response is None:
+        return False, "invalid_output", None, observed_model, warnings, "Claude returned an empty response."
+    return True, "completed", response, observed_model, warnings, None
 
 
 def _terminate_process_group(proc: subprocess.Popen) -> tuple[str, str]:
@@ -496,6 +671,13 @@ def run_delegation(
             EXIT_MISSING_BINARY, "missing_binary",
             f"Executable for harness '{args.harness}' was not found.",
         )
+    missing = missing_sandbox_binaries(args, active_env)
+    if missing:
+        return finish(
+            EXIT_MISSING_BINARY, "missing_binary",
+            f"Claude workspace-write requires the Bash sandbox; missing: {', '.join(missing)}. "
+            "Install the bubblewrap and socat packages. The worker was not launched.",
+        )
 
     try:
         _prepare_artifact_paths(output_path, log_path, prompt_path)
@@ -507,8 +689,7 @@ def run_delegation(
         return finish(EXIT_INVALID_ARGS, "invalid_args", f"Invalid artifact path: {exc}")
 
     cmd, stdin_text = build_command(args, str(Path(binary).absolute()), prompt_text)
-    child_env = dict(active_env)
-    child_env[DEPTH_ENV_VAR] = str(depth + 1)
+    child_env = build_child_env(args, active_env, depth)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -560,6 +741,8 @@ def run_delegation(
     try:
         if args.harness == "agy":
             agent_ok, status, response, model, warnings, error = parse_agy_output(stdout_text, stderr_text)
+        elif args.harness == "claude":
+            agent_ok, status, response, model, warnings, error = parse_claude_output(stdout_text)
         else:
             agent_ok, status, response, model, warnings, error = parse_codex_output(
                 stdout_text, stderr_text, output_path,
@@ -576,13 +759,17 @@ def run_delegation(
         code = EXIT_PERMISSION_BLOCKED
     elif not process_ok:
         code = EXIT_FAILED
+        # A parser reports "failed" only when the CLI itself described the failure.
+        if status != "failed":
+            diagnostics = stderr_text.strip().splitlines()
+            error = diagnostics[-1] if diagnostics else error or f"Subprocess exited with code {proc.returncode}."
         status = "failed"
-        diagnostics = stderr_text.strip().splitlines()
-        error = diagnostics[-1] if diagnostics else error or f"Subprocess exited with code {proc.returncode}."
     else:
         code = EXIT_OK if agent_ok else EXIT_INVALID_OUTPUT
+        if status == "failed":
+            status = "invalid_output"
 
-    if args.harness == "agy" and response is not None and (process_ok or status == "permission_blocked"):
+    if args.harness != "codex" and response is not None and (process_ok or status == "permission_blocked"):
         try:
             output_path.write_text(response, encoding="utf-8")
         except (OSError, UnicodeError) as exc:

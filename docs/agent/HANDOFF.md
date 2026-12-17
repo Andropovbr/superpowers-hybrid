@@ -6,13 +6,15 @@ human approval after each phase.
 
 - **Phase 0 (diagnosis):** done. Findings are in `LEARNINGS.md`.
 - **Phase 1 (Claude as controller):** done. Decisions are in `DECISIONS.md`.
-- **Next:** Phase 2 (`--harness claude` worker), awaiting approval.
+- **Phase 2 (`--harness claude` worker):** done, tested offline and with the real CLI
+  against a fake loopback API.
+- **Next:** Phase 3 (`quota_exhausted`), awaiting approval.
 
 Open points:
 
 - The agy quota error text is unverified.
 - `socat` was missing on 2026-12-17. The user will install it.
 - The skill text was not tested with live agents (paid calls need authorization).
-- The global `delegate-cli` and Codex skill symlinks point to a directory that no
-  longer exists. `scripts/install.py install --force` is authorized once the user has seen
-  the list of links.
+- The live Claude smoke test has not run. It needs `socat` and authorization for paid
+  calls.
+- The global links were reinstalled on 2026-12-17 and follow this checkout's branch.

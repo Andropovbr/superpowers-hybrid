@@ -15,6 +15,7 @@ Never hardcode or guess model IDs from memory. Before proposing a routing table:
   use the family aliases offered by the `Agent` tool's `model` parameter. From
   another harness, use an alias supplied by the user. Accept a full model ID only
   when the user supplies it, and mark it `unverified` in the routing table.
+  `delegate-cli` takes either form and reports the served model in `observed_model`.
 
 If the user specifies `(harness, model, effort)` directly, honor it without
 substituting another model.

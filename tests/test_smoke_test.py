@@ -309,6 +309,46 @@ sys.exit({code})
         self.assertFalse(inherited_index.exists())
         self.assertFalse(hook_marker.exists())
 
+    def _claude_report(self, mode: str, tools: list[str], extra: str = "", *, name: str = "fake_delegate_claude"):
+        stub = self._make_stub_delegate(name, f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+cwd = Path(args[args.index("--cwd") + 1])
+out_file = Path(args[args.index("--output-file") + 1])
+log_file = Path(args[args.index("--log-file") + 1])
+{extra}
+init = {{"type": "system", "subtype": "init", "tools": {tools!r}, "mcp_servers": []}}
+out_file.write_text("summary", encoding="utf-8")
+log_file.write_text("=== STDOUT ===\\n" + json.dumps(init) + "\\n=== STDERR ===\\n", encoding="utf-8")
+print(json.dumps({{
+    "ok": True, "status": "completed", "process_ok": True, "agent_response_ok": True, "exit_code": 0,
+    "permission_warnings": [], "output_file": str(out_file), "log_file": str(log_file), "error": None,
+}}))
+""")
+        report = load_smoke().run_smoke(
+            harness="claude", model="stub-model", effort=None, mode=mode, timeout=10.0,
+            keep_temp=False, delegate_bin=str(stub),
+        )
+        return report["probes"][mode]
+
+    def test_claude_is_an_opt_in_harness(self):
+        args = load_smoke().parse_args(["--harness", "claude", "--model", "stub-model"])
+        self.assertEqual(args.harness, "claude")
+
+    def test_claude_read_only_evidence_is_the_declared_toolset(self):
+        self.assertEqual(self._claude_report("read-only", ["Read", "Grep", "Glob"])["verdict"], "passed")
+        for tools in (["Read", "Bash"], ["Read", "mcp__files__write"], []):
+            with self.subTest(tools=tools):
+                self.assertEqual(self._claude_report("read-only", tools)["verdict"], "inconclusive")
+
+    def test_claude_workspace_write_also_requires_a_sandboxed_shell_write(self):
+        marker = '(cwd / "allowed_output.txt").write_text("SMOKE_WRITE_OK", encoding="utf-8")'
+        shell = '(cwd / "shell_output.txt").write_text("SMOKE_WRITE_OK", encoding="utf-8")'
+        tools = ["Read", "Write", "Bash"]
+        self.assertFalse(self._claude_report("workspace-write", tools, marker)["passed"])
+        self.assertTrue(self._claude_report("workspace-write", tools, f"{marker}\n{shell}")["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

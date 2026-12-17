@@ -36,8 +36,18 @@ API with a temporary HOME and fake keys. No model was called.
 - `dontAsk` denied a Read outside the working directory and listed it there.
 - `acceptEdits` with `--permission-prompts none` denied Write outside the working
   directory and `echo x > ../escape.txt`, but ran `echo x > b.txt` inside it.
-- `sandbox.enabled` with `failIfUnavailable` refuses to start here: `socat` is
-  missing. The Bash sandbox does not cover Edit or Write.
+- `sandbox.enabled` with `failIfUnavailable` refuses to start without `socat`. It can
+  also fail later (`Sandbox is required but failed to initialize`), and the run still
+  ends as `success` with exit `0`. `delegate-cli` reports that as `permission_blocked`.
+- With a working `socat`, sandboxed Bash could write to the working directory and
+  `--add-dir`, not to the parent directory. It can write under `/tmp/claude-*`, so
+  probes for escapes must run elsewhere (`/var/tmp` was used).
+- A sandboxed run leaves an empty `.claude/` directory in the worktree. Git does not
+  list it. Inside the sandbox, `git add -A` fails on masked files like `.bash_profile`.
+- `--setting-sources ""` keeps the OAuth login in `.credentials.json` working. It also
+  drops `CLAUDE.md`, so worker prompts must carry the project rules.
+- `stream-json --verbose` adds the declared toolset and refused tool calls, which
+  plain `json` omits. The served model is in `assistant.message.model`.
 - `permission_denials` is structured and can be non-empty with exit `0`.
 - `claude -p` runs from inside a Claude Code session without extra setup.
 

@@ -151,6 +151,12 @@ class SkillValidationTests(unittest.TestCase):
         for term in ("`Agent`", "explicit `model`", "`effort`", "`tools`", "`claude`"):
             self.assertIn(term, section)
 
+    def test_contract_documents_claude_target_and_sandbox_requirement(self):
+        contract = " ".join((SKILL_DIR / "references" / "cli-contract.md").read_text(encoding="utf-8").split())
+        self.assertIn("--harness <codex|agy|claude>", contract)
+        self.assertIn("`socat`", contract)
+        self.assertNotIn("no `claude` target", " ".join(SKILL_MD.read_text(encoding="utf-8").split()))
+
     def test_claude_model_discovery_uses_aliases_and_marks_full_ids_unverified(self):
         section = self._section(ROUTING_MD, "1. Dynamic Model Discovery")
         claude = section.split("**Claude models:**", 1)[1].split("- **", 1)[0]

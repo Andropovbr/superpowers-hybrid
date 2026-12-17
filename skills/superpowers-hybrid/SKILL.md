@@ -16,8 +16,7 @@ continues to own brainstorming, planning, git worktrees, TDD, briefs, review
 packages, verification, and the canonical progress ledger. This skill adds only:
 
 1. Routing between **Codex**, **Antigravity (`agy`)**, and **Claude Code**. Any of
-   them can be the controller. `delegate-cli` currently launches `codex` and `agy`;
-   Claude Code workers are native subagents of a Claude Code controller.
+   them can be the controller, and `delegate-cli` can launch any of them as a worker.
 2. Explicit human gates before implementation, after review, and on errors.
 3. Clean cross-harness execution via the shared `delegate-cli` adapter.
 
@@ -98,8 +97,7 @@ harness, model, effort, verified access mode, and transport (`native` or
     [routing-and-gates.md](references/routing-and-gates.md) for full model IDs,
     overrides, and restricting access with `tools`.
   - If native permissions cannot be verified or are insufficient, propose
-    `delegate-cli` for the same harness as part of the approved routing. It has no
-    `claude` target yet, so on Claude Code propose another harness instead.
+    `delegate-cli` for the same harness as part of the approved routing.
 - **Other harness (cross-harness) or approved same-harness CLI route:**
   - Read [cli-contract.md](references/cli-contract.md) and invoke `delegate-cli`
     from `PATH` (independent execution, no `--resume`).

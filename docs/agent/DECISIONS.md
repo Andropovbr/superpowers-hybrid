@@ -13,10 +13,17 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
 - Background dispatches are recorded in `hybrid-session.md` before launch, so a
   resumed session does not dispatch the same scope twice.
 
+## Implemented (phase 2)
+
+- Claude `workspace-write` requires the Bash sandbox. Without `bwrap` or `socat`,
+  `delegate-cli` returns `missing_binary` (exit 4) and does not launch the worker.
+- Claude workers run with a fixed toolset and without user, project, or local
+  settings, so a permissive user configuration cannot widen the requested access.
+- `delegate-cli` removes `CLAUDE_CODE_RETRY_WATCHDOG` from the worker environment
+  because it waits for a usage limit to reset instead of reporting it.
+
 ## Pending implementation
 
-- **Phase 2:** Claude `workspace-write` requires the Bash sandbox. If `socat` or
-  another dependency is missing, `delegate-cli` refuses with a clear error.
 - **Phase 3:** `quota_exhausted` (exit 8) carries `quota_kind`: `usage_limit` or
   `rate_limit`. A reset time without a timezone is local time, plus one day if it
   has passed. If it cannot be read, use a configurable default cooldown and set
