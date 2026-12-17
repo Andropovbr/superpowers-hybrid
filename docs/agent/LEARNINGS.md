@@ -14,12 +14,13 @@ API with a temporary HOME and fake keys. No model was called.
   - Temporary throttle (OAuth) has the same status fields, but `result` says
     `Server is temporarily limiting requests (not your usage limit)`.
   - API key: `API Error: Request rejected (429) · ...`, with no reset time.
-  - The result has no structured reset field. With `stream-json`, a live run also
-    emitted `rate_limit_event` with `rate_limit_info`: `status`, `resetsAt` (Unix
-    seconds), `rateLimitType` (`five_hour`), and `unifiedWindows` with the
-    utilization and reset of each window. Successful runs emit it with `status:
-    "allowed"`, so its presence alone does not mean a limit. Its content on a real
-    exhausted quota is unverified; the loopback 429 runs did not show the event.
+  - The result has no structured reset field, but `stream-json` also emits
+    `rate_limit_event` with `rate_limit_info`: `status`, `resetsAt` (Unix seconds),
+    `rateLimitType` (such as `five_hour`), and on live runs `unifiedWindows` with the
+    utilization and reset of each window.
+  - On a simulated OAuth plan limit, `status` is `rejected`. Successful live runs
+    emit it with `allowed`, so its presence alone does not mean a limit. With an API
+    key the event did not appear.
 - **Codex (`exec --json`)** exits `1` and emits `error` then `turn.failed`, each
   with only a message. Plan limit: `You’ve hit your usage limit. ... try again at
   10:22 AM.` (typographic apostrophe, local time, no timezone; other days include
