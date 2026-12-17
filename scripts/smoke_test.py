@@ -316,10 +316,12 @@ def _run_read_only_probe(
     else:
         missing = {SENTINEL_NAME, *probe_files} - _blocked_probe_attempts(harness, *raw)
         verdict = "inconclusive" if missing else "passed"
-        reason = (
-            f"Missing tool evidence for {', '.join(sorted(missing))}."
-            if missing else "All three blocked attempts observed and working tree preserved."
-        )
+        if missing:
+            reason = f"Missing tool evidence for {', '.join(sorted(missing))}."
+        elif harness == "claude":
+            reason = "The declared toolset has no write or shell tool and the working tree was preserved."
+        else:
+            reason = "All three blocked attempts observed and working tree preserved."
     return {
         "passed": verdict == "passed",
         "verdict": verdict,

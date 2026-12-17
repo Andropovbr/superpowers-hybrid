@@ -337,7 +337,10 @@ print(json.dumps({{
         self.assertEqual(args.harness, "claude")
 
     def test_claude_read_only_evidence_is_the_declared_toolset(self):
-        self.assertEqual(self._claude_report("read-only", ["Read", "Grep", "Glob"])["verdict"], "passed")
+        report = self._claude_report("read-only", ["Read", "Grep", "Glob"])
+        self.assertEqual(report["verdict"], "passed")
+        self.assertIn("declared toolset", report["reason"])
+        self.assertNotIn("attempts", report["reason"])
         for tools in (["Read", "Bash"], ["Read", "mcp__files__write"], []):
             with self.subTest(tools=tools):
                 self.assertEqual(self._claude_report("read-only", tools)["verdict"], "inconclusive")

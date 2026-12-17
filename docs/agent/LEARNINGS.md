@@ -14,7 +14,12 @@ API with a temporary HOME and fake keys. No model was called.
   - Temporary throttle (OAuth) has the same status fields, but `result` says
     `Server is temporarily limiting requests (not your usage limit)`.
   - API key: `API Error: Request rejected (429) · ...`, with no reset time.
-  - The result has no structured reset field, so the time must be parsed.
+  - The result has no structured reset field. With `stream-json`, a live run also
+    emitted `rate_limit_event` with `rate_limit_info`: `status`, `resetsAt` (Unix
+    seconds), `rateLimitType` (`five_hour`), and `unifiedWindows` with the
+    utilization and reset of each window. Successful runs emit it with `status:
+    "allowed"`, so its presence alone does not mean a limit. Its content on a real
+    exhausted quota is unverified; the loopback 429 runs did not show the event.
 - **Codex (`exec --json`)** exits `1` and emits `error` then `turn.failed`, each
   with only a message. Plan limit: `You’ve hit your usage limit. ... try again at
   10:22 AM.` (typographic apostrophe, local time, no timezone; other days include
@@ -59,3 +64,9 @@ API with a temporary HOME and fake keys. No model was called.
   `disable-model-invocation` field without error.
 - The Claude Code Bash tool stops waiting for a foreground command after at most
   10 minutes by default, the same as the default `delegate-cli --timeout`.
+
+## Live smoke
+
+- 2026-12-17, Claude Code 2.1.351, alias `sonnet`: `read-only` and `workspace-write`
+  passed with the subscription login and the installed `socat`. `observed_model`
+  reported the full served model ID.
