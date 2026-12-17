@@ -1,8 +1,9 @@
 # superpowers-hybrid (V1)
 
 Minimal, globally installable complementary layer over **Superpowers** enabling
-human-gated, bidirectional delegation between **Codex** and **Antigravity (`agy`)**
-on Linux/WSL.
+human-gated delegation between **Codex**, **Antigravity (`agy`)**, and
+**Claude Code** on Linux/WSL. Any of the three can be the controller. `delegate-cli`
+currently launches Codex and Antigravity workers.
 
 Superpowers remains completely untouched and continues to own brainstorming,
 planning, git worktrees, TDD, briefs, review packages, verification, and the
@@ -16,8 +17,9 @@ resulting Superpowers commit ranges and artifacts.
 ## Architecture Boundary
 
 - **`skills/superpowers-hybrid/`** — Single canonical skill source shared by
-  Codex (symlink in `~/.agents/skills/superpowers-hybrid`) and Antigravity
-  (native plugin via root `plugin.json`). Handles dynamic model discovery,
+  Codex (symlink in `~/.agents/skills/superpowers-hybrid`), Claude Code (symlink in
+  `~/.claude/skills/superpowers-hybrid`), and Antigravity (native plugin via root
+  `plugin.json`). Handles dynamic model discovery,
   session review frequency (`per-task`, `per-group`, `final-only`), human gates,
   and ledger-compatible resumption (`hybrid-session.md` alongside untouched
   `progress.md`).
@@ -52,7 +54,9 @@ python3 scripts/install.py uninstall
 
 - **Explicit activation by default:** Codex loads the skill only on explicit
   invocation (`allow_implicit_invocation: false`); Antigravity supports explicit
-  opt-in plus native `agy plugin disable/enable superpowers-hybrid`.
+  opt-in plus native `agy plugin disable/enable superpowers-hybrid`; Claude Code
+  loads it only when you type `/superpowers-hybrid`
+  (`disable-model-invocation: true`).
 - **Precedence:** Session prompt (`superpowers-hybrid on|off`, routing, review
   frequency) > optional `<repo>/.superpowers-hybrid.json` > optional
   `~/.config/superpowers-hybrid/config.json` > skill defaults.

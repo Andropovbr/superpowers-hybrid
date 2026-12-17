@@ -9,6 +9,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / "skills" / "superpowers-hybrid"
 SKILL_MD = SKILL_DIR / "SKILL.md"
 OPENAI_YAML = SKILL_DIR / "agents" / "openai.yaml"
+ROUTING_MD = SKILL_DIR / "references" / "routing-and-gates.md"
 PLUGIN_JSON = REPO_ROOT / "plugin.json"
 
 FORBIDDEN_PATTERNS = (
@@ -76,6 +77,8 @@ class SkillValidationTests(unittest.TestCase):
         desc = fm.get("description", "")
         self.assertTrue(desc, "SKILL.md frontmatter must include description")
         self.assertIn("explicit", desc.lower())
+        # Claude Code equivalent of Codex's allow_implicit_invocation: false.
+        self.assertEqual(fm.get("disable-model-invocation"), "true")
         self.assertLess(len(body.encode("utf-8")), 24000)
         self.assertLess(len(body.splitlines()), 500)
 
@@ -132,6 +135,37 @@ class SkillValidationTests(unittest.TestCase):
             "accidental",
         ):
             self.assertIn(required_term, corpus, f"Missing required invariant concept: {required_term}")
+
+    def _section(self, path: Path, heading: str) -> str:
+        """Return one Markdown section, whitespace-normalized."""
+        text = path.read_text(encoding="utf-8")
+        match = re.search(rf"^(#+) {re.escape(heading)}[^\n]*\n(.*)", text, re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(match, f"Missing section {heading!r} in {path.name}")
+        level = len(match.group(1))
+        body = re.split(rf"^#{{1,{level}}} ", match.group(2), maxsplit=1, flags=re.MULTILINE)[0]
+        return " ".join(body.split())
+
+    def test_claude_code_native_dispatch_requires_explicit_model(self):
+        section = self._section(SKILL_MD, "4. Hybrid Dispatch Rules")
+        self.assertIn("In **Claude Code**", section)
+        for term in ("`Agent`", "explicit `model`", "`effort`", "`tools`", "`claude`"):
+            self.assertIn(term, section)
+
+    def test_claude_model_discovery_uses_aliases_and_marks_full_ids_unverified(self):
+        section = self._section(ROUTING_MD, "1. Dynamic Model Discovery")
+        claude = section.split("**Claude models:**", 1)[1].split("- **", 1)[0]
+        self.assertIn("alias", claude)
+        self.assertIn("no listing command", claude)
+        self.assertIn("`unverified`", claude)
+
+    def test_background_dispatch_is_recorded_before_launch_and_checked_on_resume(self):
+        background = self._section(ROUTING_MD, "Background dispatch record")
+        self.assertIn("hybrid-session.md", background)
+        self.assertIn("before launching", background.lower())
+        self.assertIn("`running`", background)
+        resume = self._section(ROUTING_MD, "5. Resumption Protocol")
+        self.assertIn("`Background Dispatch` still marked `running`", resume)
+        self.assertIn("Never dispatch the same scope again", resume)
 
 
 if __name__ == "__main__":

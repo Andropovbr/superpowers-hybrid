@@ -11,6 +11,10 @@ Never hardcode or guess model IDs from memory. Before proposing a routing table:
   `${CODEX_HOME:-$HOME/.codex}/models_cache.json` as a best-effort catalog if
   readable, or accept the user-supplied identifier explicitly marked as
   `unverified`.
+- **Claude models:** Claude Code has no listing command. In a Claude Code session,
+  use the family aliases offered by the `Agent` tool's `model` parameter. From
+  another harness, use an alias supplied by the user. Accept a full model ID only
+  when the user supplies it, and mark it `unverified` in the routing table.
 
 If the user specifies `(harness, model, effort)` directly, honor it without
 substituting another model.
@@ -83,6 +87,42 @@ diagnostic, log path when available, and the requirement for explicit human
 authorization to proceed. Record the human decision in the same file before
 closing the pause and follow only the authorized action.
 
+### Claude Code native subagents
+
+- **Model:** the `Agent` tool's `model` parameter takes an alias. A full model ID
+  needs a subagent definition (`~/.claude/agents/` or `.claude/agents/`) with that
+  ID in its `model` field; propose creating one at Gate 1. An alias from the same
+  family as the controller's model runs the controller's version, so show that in
+  the routing table.
+- **Overrides:** `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` replaces the requested model
+  and `CLAUDE_CODE_EFFORT_LEVEL` replaces the requested effort. If either is set,
+  report it at Gate 1 because the approved route would not be honored.
+- **Read-only:** use a subagent definition whose `tools` field lists only `Read`,
+  `Grep`, and `Glob`. The built-in `Explore` and `Plan` types keep `Bash`, so they
+  do not establish read-only access.
+- **Workspace-write:** subagents run under the session's permission mode. Show that
+  mode in the routing table.
+- **Nested delegation:** omit `Agent` from `tools`, or add it to `disallowedTools`.
+  With a built-in type that keeps `Agent`, only the mandatory prompt clause applies;
+  state that limit in the routing line.
+
+### Background dispatch record
+
+Claude Code stops waiting for a foreground shell command after at most 10 minutes
+by default, the same as the adapter's default `--timeout`. There, start
+`delegate-cli` with `run_in_background: true`. On any host, use the background when
+the timeout can exceed the foreground limit.
+
+1. Before launching, add a `Background Dispatch` entry to
+   `<workspace>/hybrid-session.md` with status `running`, the scope, approved route
+   and access, `BASE` when writing, start time, `--timeout`, and the prompt, output,
+   log, and envelope paths. Use new output, log, and envelope files for each dispatch.
+2. Redirect `stdout` to that envelope file, such as
+   `<workspace>/outputs/<step>.json`, so the result survives the session.
+3. Keep one `running` entry per scope and let no other writer use its worktree.
+4. When the command ends, read the envelope and change the status to `finished`
+   before continuing to verification or Gate 3.
+
 ## 4. Three-Level Completion Verification
 
 Never equate `exit_code == 0` (or even `delegate-cli` `ok: true`) with task
@@ -119,19 +159,27 @@ completion. Evaluate three distinct layers:
 
 ## 5. Resumption Protocol
 
-When resuming a plan in either Codex or Antigravity:
+When resuming a plan in any supported controller:
 1. Resolve `<workspace>` with Superpowers' `sdd-workspace PLAN_FILE`.
 2. Read `<workspace>/progress.md` and `git log` to identify already completed
    tasks (`Task <N>: complete ...`) — never redo them.
 3. Read `<workspace>/hybrid-session.md` if present to restore the approved
-   routing, review boundaries, open gates, and any implementation handoff.
-4. If a `Gate 3 Pause` is open, surface the saved diagnostic and wait for
+   routing, review boundaries, open gates, background dispatches, and any
+   implementation handoff.
+4. Resolve every `Background Dispatch` still marked `running` before choosing
+   other work. Never dispatch the same scope again while one is unresolved:
+   - Envelope file holds complete JSON: mark it `finished` and process the result.
+   - No complete envelope, but a `delegate-cli` process with the recorded
+     `--log-file` is alive: wait for it.
+   - Neither: the outcome is unknown. Open a `Gate 3 Pause` with the recorded
+     paths and the current worktree status.
+5. If a `Gate 3 Pause` is open, surface the saved diagnostic and wait for
    explicit human authorization before choosing a next task or re-dispatching.
    A request to resume the plan alone does not authorize retrying a blocked move.
-5. Reconcile any recorded handoff against the report, worktree, and Git
+6. Reconcile any recorded handoff against the report, worktree, and Git
    history. If the verified changes are still uncommitted, finish the controller
    handoff. If the controller's commit is already present, use its range for
    the remaining review or ledger step. Pause for human direction if the work
    or commit cannot be attributed to the recorded scope.
-6. If `Pending Review Triage` is open, resume directly at Gate 2. Otherwise,
+7. If `Pending Review Triage` is open, resume directly at Gate 2. Otherwise,
    check for a due review boundary before selecting the next task.

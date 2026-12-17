@@ -25,12 +25,13 @@ DEFAULT_CONFIG = {
 }
 
 
-def _targets(home: Path, bin_dir: Path | None) -> tuple[Path, Path, Path]:
+def _targets(home: Path, bin_dir: Path | None) -> tuple[Path, Path, Path, Path]:
     resolved_bin = bin_dir if bin_dir is not None else (home / ".local" / "bin")
     cli_link = resolved_bin / "delegate-cli"
     codex_skill_link = home / ".agents" / "skills" / PLUGIN_NAME
+    claude_skill_link = home / ".claude" / "skills" / PLUGIN_NAME
     config_file = home / ".config" / PLUGIN_NAME / "config.json"
-    return cli_link, codex_skill_link, config_file
+    return cli_link, codex_skill_link, claude_skill_link, config_file
 
 
 def _ensure_symlink(link_path: Path, target: Path, *, force: bool, dry_run: bool) -> str:
@@ -119,11 +120,12 @@ def install_all(
     init_config: bool = False,
 ) -> dict:
     home_dir = Path(home) if home is not None else Path.home()
-    cli_link, codex_link, config_file = _targets(home_dir, bin_dir)
+    cli_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
 
-    # Detect collisions at both destinations before changing either link.
+    # Detect collisions at every destination before changing any link.
     cli_state = _ensure_symlink(cli_link, DELEGATE_CLI_SRC, force=force, dry_run=True)
     codex_state = _ensure_symlink(codex_link, SKILL_SRC, force=force, dry_run=True)
+    claude_state = _ensure_symlink(claude_link, SKILL_SRC, force=force, dry_run=True)
     if not dry_run and DELEGATE_CLI_SRC.is_file():
         mode = stat.S_IMODE(DELEGATE_CLI_SRC.stat().st_mode)
         executable_mode = mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
@@ -132,6 +134,7 @@ def install_all(
     if not dry_run:
         cli_state = _ensure_symlink(cli_link, DELEGATE_CLI_SRC, force=force, dry_run=False)
         codex_state = _ensure_symlink(codex_link, SKILL_SRC, force=force, dry_run=False)
+        claude_state = _ensure_symlink(claude_link, SKILL_SRC, force=force, dry_run=False)
 
     config_state = "skipped"
     if init_config:
@@ -156,6 +159,7 @@ def install_all(
         "ok": agy_ok,
         "delegate_cli": {"path": str(cli_link), "status": cli_state},
         "codex_skill": {"path": str(codex_link), "status": codex_state},
+        "claude_skill": {"path": str(claude_link), "status": claude_state},
         "antigravity_plugin": agy_result,
         "config": {"path": str(config_file), "status": config_state},
     }
@@ -170,10 +174,11 @@ def uninstall_all(
     dry_run: bool = False,
 ) -> dict:
     home_dir = Path(home) if home is not None else Path.home()
-    cli_link, codex_link, config_file = _targets(home_dir, bin_dir)
+    cli_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
 
     cli_state = _remove_owned_symlink(cli_link, DELEGATE_CLI_SRC, dry_run=dry_run)
     codex_state = _remove_owned_symlink(codex_link, SKILL_SRC, dry_run=dry_run)
+    claude_state = _remove_owned_symlink(claude_link, SKILL_SRC, dry_run=dry_run)
 
     if skip_agy_plugin:
         agy_result = {"status": "skipped_by_flag"}
@@ -188,6 +193,7 @@ def uninstall_all(
         "ok": agy_ok,
         "delegate_cli": {"path": str(cli_link), "status": cli_state},
         "codex_skill": {"path": str(codex_link), "status": codex_state},
+        "claude_skill": {"path": str(claude_link), "status": claude_state},
         "antigravity_plugin": agy_result,
         "config": {"path": str(config_file), "status": "preserved"},
     }
@@ -200,7 +206,7 @@ def check_status(
     agy_bin: str | None = None,
 ) -> dict:
     home_dir = Path(home) if home is not None else Path.home()
-    cli_link, codex_link, config_file = _targets(home_dir, bin_dir)
+    cli_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
 
     def _inspect_link(link_path: Path, expected: Path) -> str:
         if link_path.is_symlink():
@@ -222,6 +228,10 @@ def check_status(
         "codex_skill": {
             "path": str(codex_link),
             "status": _inspect_link(codex_link, SKILL_SRC),
+        },
+        "claude_skill": {
+            "path": str(claude_link),
+            "status": _inspect_link(claude_link, SKILL_SRC),
         },
         "config": {
             "path": str(config_file),

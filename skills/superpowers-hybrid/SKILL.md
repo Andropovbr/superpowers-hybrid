@@ -2,10 +2,11 @@
 name: superpowers-hybrid
 description: >-
   Explicit opt-in multi-harness delegation layer complementing Superpowers across
-  Codex and Antigravity with human approval gates. Use ONLY when the user
-  explicitly invokes superpowers-hybrid or requests hybrid Codex/Antigravity
-  delegation. Do not trigger automatically for ordinary tasks or standard
-  Superpowers sessions.
+  Codex, Antigravity, and Claude Code with human approval gates. Use ONLY when
+  the user explicitly invokes superpowers-hybrid or requests hybrid delegation
+  between these harnesses. Do not trigger automatically for ordinary tasks or
+  standard Superpowers sessions.
+disable-model-invocation: true
 ---
 
 # Superpowers Hybrid (V1)
@@ -14,7 +15,9 @@ Minimal complementary layer over an untouched Superpowers installation. Superpow
 continues to own brainstorming, planning, git worktrees, TDD, briefs, review
 packages, verification, and the canonical progress ledger. This skill adds only:
 
-1. Bidirectional routing between **Codex** and **Antigravity (`agy`)**.
+1. Routing between **Codex**, **Antigravity (`agy`)**, and **Claude Code**. Any of
+   them can be the controller. `delegate-cli` currently launches `codex` and `agy`;
+   Claude Code workers are native subagents of a Claude Code controller.
 2. Explicit human gates before implementation, after review, and on errors.
 3. Clean cross-harness execution via the shared `delegate-cli` adapter.
 
@@ -55,7 +58,7 @@ this skill is active you **MUST override**:
 - Never run automatic retries, fallback routing, automatic fix-loops, or automatic
   model escalations.
 - Never allow delegated workers to spawn subagents or call `delegate-cli`, `codex`,
-  or `agy` unless the user explicitly authorizes nested delegation.
+  `agy`, or `claude` unless the user explicitly authorizes nested delegation.
 
 ## 3. Routing, Review Frequency, and Human Gates
 
@@ -89,19 +92,28 @@ harness, model, effort, verified access mode, and transport (`native` or
     `model`, and explicit `reasoning_effort`.
   - In **Antigravity**: use native `swarm` (`action: "add"`) when exact model
     selection is needed, or `invoke_subagent` only when a generic tier suffices.
+  - In **Claude Code**: use the `Agent` tool with a fresh (non-fork) subagent, an
+    explicit `model` alias, and `effort` when the approved route sets one. Follow
+    "Claude Code native subagents" in
+    [routing-and-gates.md](references/routing-and-gates.md) for full model IDs,
+    overrides, and restricting access with `tools`.
   - If native permissions cannot be verified or are insufficient, propose
-    `delegate-cli` for the same harness as part of the approved routing.
+    `delegate-cli` for the same harness as part of the approved routing. It has no
+    `claude` target yet, so on Claude Code propose another harness instead.
 - **Other harness (cross-harness) or approved same-harness CLI route:**
   - Read [cli-contract.md](references/cli-contract.md) and invoke `delegate-cli`
     from `PATH` (independent execution, no `--resume`).
   - Keep raw logs in `<workspace>/logs/` and read only the compact JSON envelope
     plus the clean output or task report file.
+  - Run calls that can outlast the host's foreground command limit in the
+    background, after writing the "Background dispatch record" described in
+    [routing-and-gates.md](references/routing-and-gates.md).
 - If no available route satisfies the requested permissions, surface the
   limitation and wait for the human to decide. Changes to approved routing
   require human approval before dispatch.
 - **Mandatory prompt clause for every worker (native or external):**
   Include an explicit instruction prohibiting subagent spawning and prohibiting
-  invoking `delegate-cli`, `codex`, or `agy`. Note that `SUPERPOWERS_HYBRID_DEPTH`
+  invoking `delegate-cli`, `codex`, `agy`, or `claude`. Note that `SUPERPOWERS_HYBRID_DEPTH`
   in `delegate-cli` is an accidental-delegation guard, not a security boundary.
 
 ## 5. Ledger Compatibility and Resumption
@@ -110,8 +122,9 @@ harness, model, effort, verified access mode, and transport (`native` or
   (Line 1 `# SDD ledger — plan: <plan-path>`, completed tasks as
   `Task <N>: complete (...)`, and **never** write `fix round` lines).
 - Store hybrid-only session state (approved routing table, `review_frequency`,
-  implementation handoff, pending Gate 2 findings and any Gate 3 pause) in
+  implementation handoff, background dispatches, pending Gate 2 findings and any
+  Gate 3 pause) in
   `<workspace>/hybrid-session.md` inside the Superpowers workspace.
 - On resumption, read `<workspace>/progress.md` for completed tasks and
-  `<workspace>/hybrid-session.md` for routing, any handoff, pending triage, and
-  Gate 3 pauses before choosing the next action.
+  `<workspace>/hybrid-session.md` for routing, any handoff, background dispatches,
+  pending triage, and Gate 3 pauses before choosing the next action.

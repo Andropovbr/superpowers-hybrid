@@ -89,6 +89,58 @@ print("ok")
         self.assertFalse(existing.is_symlink())
         self.assertFalse((self.fake_home / ".local/bin/delegate-cli").is_symlink())
 
+    def test_claude_skill_symlink_is_installed_reported_and_removed(self):
+        mod = load_installer()
+        kwargs = {"home": self.fake_home, "agy_bin": str(self.fake_agy)}
+        link = self.fake_home / ".claude" / "skills" / "superpowers-hybrid"
+        source = (REPO_ROOT / "skills" / "superpowers-hybrid").resolve()
+
+        self.assertEqual(mod.check_status(**kwargs)["claude_skill"]["status"], "not_installed")
+        preview = mod.install_all(**kwargs, dry_run=True)
+        self.assertEqual(preview["claude_skill"], {"path": str(link), "status": "linked"})
+        self.assertFalse(link.is_symlink())
+
+        self.assertEqual(mod.install_all(**kwargs)["claude_skill"]["status"], "linked")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), source)
+        self.assertEqual(mod.install_all(**kwargs)["claude_skill"]["status"], "unchanged")
+        self.assertEqual(mod.check_status(**kwargs)["claude_skill"]["status"], "installed")
+
+        self.assertEqual(mod.uninstall_all(**kwargs)["claude_skill"]["status"], "removed")
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(source.is_dir())
+        self.assertEqual(mod.uninstall_all(**kwargs)["claude_skill"]["status"], "absent")
+
+    def test_claude_skill_collision_blocks_every_link_without_force(self):
+        mod = load_installer()
+        existing = self.fake_home / ".claude" / "skills" / "superpowers-hybrid"
+        existing.mkdir(parents=True)
+        (existing / "SKILL.md").write_text("user skill", encoding="utf-8")
+
+        with self.assertRaises(FileExistsError):
+            mod.install_all(home=self.fake_home, skip_agy_plugin=True)
+        self.assertEqual((existing / "SKILL.md").read_text(encoding="utf-8"), "user skill")
+        self.assertFalse((self.fake_home / ".local/bin/delegate-cli").is_symlink())
+        self.assertFalse((self.fake_home / ".agents/skills/superpowers-hybrid").is_symlink())
+
+    def test_force_replaces_dangling_links_from_a_moved_checkout(self):
+        mod = load_installer()
+        moved = Path(self.tmp.name) / "moved-checkout"
+        links = {
+            self.fake_home / ".local/bin/delegate-cli": REPO_ROOT / "bin/delegate-cli",
+            self.fake_home / ".agents/skills/superpowers-hybrid": REPO_ROOT / "skills/superpowers-hybrid",
+            self.fake_home / ".claude/skills/superpowers-hybrid": REPO_ROOT / "skills/superpowers-hybrid",
+        }
+        for link in links:
+            link.parent.mkdir(parents=True)
+            link.symlink_to(moved / link.name)
+
+        with self.assertRaises(FileExistsError):
+            mod.install_all(home=self.fake_home, skip_agy_plugin=True)
+        mod.install_all(home=self.fake_home, skip_agy_plugin=True, force=True)
+        for link, source in links.items():
+            self.assertEqual(link.resolve(strict=True), source.resolve())
+
     def test_uninstall_removes_only_matching_symlinks_and_calls_agy_uninstall(self):
         mod = load_installer()
         mod.install_all(home=self.fake_home, agy_bin=str(self.fake_agy))

@@ -40,3 +40,12 @@ API with a temporary HOME and fake keys. No model was called.
   missing. The Bash sandbox does not cover Edit or Write.
 - `permission_denials` is structured and can be non-empty with exit `0`.
 - `claude -p` runs from inside a Claude Code session without extra setup.
+
+## Skill loading
+
+- With the symlinks in a temporary HOME, both real CLIs loaded the skill body on
+  explicit invocation (`/superpowers-hybrid`, `$superpowers-hybrid`). Neither sent
+  its description or body to the model for an ordinary prompt. Codex accepts the
+  `disable-model-invocation` field without error.
+- The Claude Code Bash tool stops waiting for a foreground command after at most
+  10 minutes by default, the same as the default `delegate-cli --timeout`.

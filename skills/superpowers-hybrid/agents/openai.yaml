@@ -1,6 +1,6 @@
 interface:
   display_name: "Superpowers Hybrid"
-  short_description: "Explicit human-gated Codex <-> Antigravity delegation layer for Superpowers"
+  short_description: "Explicit human-gated delegation across Codex, Antigravity, and Claude Code for Superpowers"
   default_prompt: "Activate superpowers-hybrid for this session and propose a harness, model, and effort routing table."
 
 policy:

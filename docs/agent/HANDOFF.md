@@ -5,11 +5,14 @@ Branch: `feat/claude-and-quota-fallback`. One commit per phase, no push. Stop fo
 human approval after each phase.
 
 - **Phase 0 (diagnosis):** done. Findings are in `LEARNINGS.md`.
-- **Next:** Phase 1 (Claude as controller), awaiting approval.
+- **Phase 1 (Claude as controller):** done. Decisions are in `DECISIONS.md`.
+- **Next:** Phase 2 (`--harness claude` worker), awaiting approval.
 
 Open points:
 
 - The agy quota error text is unverified.
-- `socat` is not installed, so the Claude Bash sandbox cannot start.
+- `socat` was missing on 2026-12-17. The user will install it.
+- The skill text was not tested with live agents (paid calls need authorization).
 - The global `delegate-cli` and Codex skill symlinks point to a directory that no
-  longer exists. Reinstalling needs `scripts/install.py install --force`.
+  longer exists. `scripts/install.py install --force` is authorized once the user has seen
+  the list of links.
