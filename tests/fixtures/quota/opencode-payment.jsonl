@@ -1,0 +1,2 @@
+{"type":"step_start","timestamp":1797617983438,"sessionID":"ses_x","part":{"id":"prt_x","sessionID":"ses_x","messageID":"msg_x","type":"step-start","snapshot":"x"}}
+{"type":"error","timestamp":1797617983467,"sessionID":"ses_x","error":{"type":"provider.quota","message":"Insufficient balance","status":402,"response":{"body":"{\"error\": {\"message\": \"Insufficient balance\", \"type\": \"payment_required\"}}"}}}

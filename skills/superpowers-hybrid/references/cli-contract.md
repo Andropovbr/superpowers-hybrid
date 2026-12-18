@@ -12,7 +12,7 @@ plan exists" in `routing-and-gates.md` as `<workspace>`.
 
 ```bash
 delegate-cli \
-  --harness <codex|agy|claude> \
+  --harness <codex|agy|claude|opencode> \
   --model <model-id> \
   --effort <low|medium|high|xhigh|max> \
   --access <read-only|workspace-write> \
@@ -33,6 +33,13 @@ Notes:
 - `--timeout` takes a finite number of seconds. Use `0` to omit the time limit.
 - `claude` workers ignore user, project, and local settings, MCP servers, skills, and
   `CLAUDE.md`. Put the project rules that the worker needs in the prompt or brief.
+- `opencode` takes `--model provider/model`. `--effort` selects the model variant
+  `provider/model#<effort>`; a variant the model does not offer fails. A `#variant`
+  in `--model` cannot be combined with `--effort`.
+- `opencode` workers read the project's `AGENTS.md` (or `CLAUDE.md`) and its
+  `opencode.json`, but cannot widen their access, use skills, MCP tools, the web, or
+  subagents. They need `bwrap` on `PATH` in both access modes. An existing
+  `OPENCODE_CONFIG_CONTENT` must be a JSON object; the adapter adds its agent to it.
 - `claude` with `workspace-write` needs `bwrap` and `socat` on `PATH`. Without them
   the adapter refuses to launch the worker.
 - No `--resume` flag exists in V1: every external call is independent and relies
@@ -76,7 +83,8 @@ The quota fields are set only with `quota_exhausted`:
 
 - `quota_kind`: `usage_limit` (a plan window, credit, or spend limit) or `rate_limit`
   (a temporary throttle or overload).
-- `quota_scope`: `account`, or `model:<name>` when the CLI names the limited model or
+- `quota_scope`: `account`, `provider:<id>` for `opencode` (each provider has its own
+  account), or `model:<name>` when the CLI names the limited model or
   family.
 - `reset_at` (UTC) and `retry_after` (seconds): the reset reported by the CLI. A time
   without a timezone is read as local time, on the next day if it has passed.
@@ -98,7 +106,7 @@ failure can still appear as `failed`.
 | `invalid_output` | `7` | Stop at Gate 3. Do not treat `process_ok: true` as success; inspect `error` and `--log-file`. |
 | `timeout` | `5` | Stop at Gate 3. The adapter sent termination to the original child process group and bounded the wait for its output. |
 | `blocked_recursion` | `3` | Stop at Gate 3. Accidental nested delegation was intercepted. |
-| `missing_binary` / `invalid_args` / `failed` | `4` / `2` / `1` | Stop at Gate 3 and report exact `error` and `--log-file`. `missing_binary` also covers the sandbox programs required by `claude` with `workspace-write`. |
+| `missing_binary` / `invalid_args` / `failed` | `4` / `2` / `1` | Stop at Gate 3 and report exact `error` and `--log-file`. `missing_binary` also covers the sandbox programs required by `claude` with `workspace-write` and by `opencode`. |
 
 ## `delegate-chain`
 
@@ -181,3 +189,17 @@ Exit codes and statuses are those of `delegate-cli`.
 - Timeout cleanup covers members of the original process group. Descendants that
   move into another group or session can survive and their remaining output may
   be unavailable after the bounded wait.
+- `opencode` has no sandbox of its own, so the adapter runs the whole worker inside
+  `bwrap`: `/` read-only, a private `/tmp`, and writable opencode data, state, and
+  cache directories. `workspace-write` adds `--cwd` and `--add-dir`; in `read-only`
+  the worktree stays read-only. Network access stays open, also for `shell`. The
+  worker can write opencode's own state, including its credentials and session
+  database. A new PID namespace ends every process the worker started, including
+  ones that called `setsid`.
+- `opencode` tools follow a generated agent that denies everything except `read`,
+  `glob`, and `grep` (plus `edit` and `shell` for `workspace-write`) and denies paths
+  outside `--cwd` and `--add-dir`. A refused call is `permission_blocked`. A write
+  blocked by `bwrap` appears only as a failed command in the log.
+- `opencode` retries rate limits and server errors without end. The adapter stops a
+  rate limit at the third attempt (`quota_exhausted`) and other errors at the sixth
+  (`failed`). `observed_model` is always `null`: no `opencode` event names the model.

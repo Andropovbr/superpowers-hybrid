@@ -1,0 +1,2 @@
+{"type":"step_start","timestamp":1797617981581,"sessionID":"ses_x","part":{"id":"prt_x","sessionID":"ses_x","messageID":"msg_x","type":"step-start","snapshot":"x"}}
+{"type":"error","timestamp":1797617981609,"sessionID":"ses_x","error":{"type":"provider.quota","message":"You exceeded your current quota, please check your plan and billing details.","status":429,"response":{"body":"{\"error\": {\"message\": \"You exceeded your current quota, please check your plan and billing details.\", \"type\": \"insufficient_quota\", \"code\": \"insufficient_quota\"}}"}}}

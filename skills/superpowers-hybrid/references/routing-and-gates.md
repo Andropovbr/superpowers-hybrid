@@ -16,6 +16,9 @@ Never hardcode or guess model IDs from memory. Before proposing a routing table:
   another harness, use an alias supplied by the user. Accept a full model ID only
   when the user supplies it, and mark it `unverified` in the routing table.
   `delegate-cli` takes either form and reports the served model in `observed_model`.
+- **opencode models:** run `opencode models`, which lists `provider/model` IDs for the
+  configured providers. Effort is a per-model `#variant` that the CLI does not list,
+  so mark a variant `unverified` unless the user supplies it.
 
 If the user specifies `(harness, model, effort)` directly, honor it without
 substituting another model.
@@ -150,11 +153,33 @@ global config.
   With a built-in type that keeps `Agent`, only the mandatory prompt clause applies;
   state that limit in the routing line.
 
+### opencode native subagents
+
+- **Model:** pass `model` to the `subagent` tool as `provider/model`, or
+  `provider/model#variant` for an approved effort. Without it the child uses its
+  agent's model or the session's.
+- **Read-only:** use the `hybrid-reader` agent that the installer links into
+  `~/.config/opencode/agents/`. It denies every action, then allows only `read`,
+  `glob`, and `grep`, and denies `external_directory` and `.env` files. opencode's
+  permission rules enforce this, not the OS. A project's `.opencode/agents/` can
+  replace an agent with the same ID, so at Gate 1 run `opencode debug agents` and
+  confirm that `hybrid-reader` still ends with those rules. The built-in `explore`
+  keeps `shell` and `general` allows everything, so neither is read-only.
+- **Workspace-write:** opencode has no OS sandbox, so a native child's `shell` can
+  write outside the worktree. Route writers through `delegate-cli` with `--harness
+  opencode`, which contains the worker with `bwrap`. Use a native writer only if the
+  human accepts that limit at Gate 1, and name it in the routing line.
+- **Nested delegation:** `hybrid-reader` denies `subagent`. Any other agent needs a
+  `subagent` deny rule; otherwise only the mandatory prompt clause applies.
+- **Results:** a child always runs in the background. Its result arrives as a
+  `<background-result kind="subagent">` message. Wait for it; do not poll.
+
 ### Background dispatch record
 
 Claude Code stops waiting for a foreground shell command after at most 10 minutes
 by default, the same as the adapter's default `--timeout`. There, start
-`delegate-cli` with `run_in_background: true`. On any host, use the background when
+`delegate-cli` with `run_in_background: true`. opencode's `shell` tool waits 2 minutes
+by default; start `delegate-cli` there with `background: true`. On any host, use the background when
 the timeout can exceed the foreground limit. `delegate-chain` applies `--timeout` to
 each attempt, so run it in the background: the total can be several times longer.
 

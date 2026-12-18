@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
@@ -30,7 +31,7 @@ EXIT_INVALID_OUTPUT = 7
 EXIT_QUOTA_EXHAUSTED = 8
 
 DEPTH_ENV_VAR = "SUPERPOWERS_HYBRID_DEPTH"
-VALID_HARNESSES = ("codex", "agy", "claude")
+VALID_HARNESSES = ("codex", "agy", "claude", "opencode")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_ACCESS = ("read-only", "workspace-write")
 
@@ -38,6 +39,7 @@ BINARY_ENV_OVERRIDES = {
     "codex": "SUPERPOWERS_HYBRID_CODEX_BIN",
     "agy": "SUPERPOWERS_HYBRID_AGY_BIN",
     "claude": "SUPERPOWERS_HYBRID_CLAUDE_BIN",
+    "opencode": "SUPERPOWERS_HYBRID_OPENCODE_BIN",
 }
 
 CLAUDE_TOOLS = {
@@ -51,6 +53,26 @@ CLAUDE_SANDBOX_BINARIES = ("bwrap", "socat")
 CLAUDE_BLOCKED_TOOL_RESULT = re.compile(
     r"(?:<tool_use_error>Error: No such tool available: |Sandbox is required\b)"
 )
+
+# opencode has no OS sandbox, so the whole worker runs inside bwrap.
+OPENCODE_AGENT = "superpowers-hybrid-worker"
+OPENCODE_TITLE = "superpowers-hybrid worker"
+OPENCODE_SANDBOX_BINARIES = ("bwrap",)
+# XDG variable, default under HOME, and the opencode directory the worker must write.
+OPENCODE_STATE_DIRS = (
+    ("XDG_DATA_HOME", (".local", "share")),
+    ("XDG_STATE_HOME", (".local", "state")),
+    ("XDG_CACHE_HOME", (".cache",)),
+)
+# Tool errors written by opencode itself when it refuses a call. Anchored, because
+# a failed tool can also return arbitrary command output.
+OPENCODE_BLOCKED_TOOL_ERROR = re.compile(
+    r"(?:No tool named \"[^\"]*\" is currently available|Permission denied: "
+    r"|This non-interactive run cannot ask the user for permission)"
+)
+# opencode retries some provider errors without limit. Stop at this attempt number.
+OPENCODE_RATE_LIMIT_ATTEMPTS = 3
+OPENCODE_RETRY_ATTEMPTS = 6
 
 PERMISSION_WARNING_PATTERNS = (
     re.compile(r"soft-denied", re.IGNORECASE),
@@ -107,6 +129,12 @@ RETRY_DELAY = re.compile(
 )
 
 CODEX_ERROR_EVENT_TYPES = frozenset({"error", "turn.failed", "response.failed"})
+# opencode classifies provider failures itself. These end the run as a usage limit.
+OPENCODE_USAGE_LIMIT_TYPES = frozenset({
+    "provider.quota", "provider.free-limit", "provider.go-limit", "provider.budget-limit",
+    "provider.model-budget-limit", "provider.chatgpt-limit", "provider.chatgpt-workspace-limit",
+})
+OPENCODE_RATE_LIMIT_TYPE = "provider.rate-limit"
 
 
 class QuotaSignal(NamedTuple):
@@ -205,10 +233,85 @@ def build_claude_settings() -> dict:
     }
 
 
+def build_opencode_agent(access: str, add_dirs: list[str]) -> dict:
+    """An agent that denies everything, then allows only what the access needs.
+
+    The last matching rule wins, and agent rules from OPENCODE_CONFIG_CONTENT come
+    after the project's, so a project config cannot widen this agent.
+    """
+    rules = [
+        ("*", "*", "deny"),
+        ("read", "*", "allow"),
+        ("read", "*.env", "deny"),
+        ("read", "*.env.*", "deny"),
+        ("read", "*.env.example", "allow"),
+        ("glob", "*", "allow"),
+        ("grep", "*", "allow"),
+    ]
+    if access == "workspace-write":
+        rules += [("edit", "*", "allow"), ("shell", "*", "allow")]
+    rules.append(("external_directory", "*", "deny"))
+    if access == "workspace-write":
+        for extra_dir in add_dirs:
+            rules += [("external_directory", extra_dir, "allow"), ("external_directory", f"{extra_dir}/*", "allow")]
+    return {
+        "description": "superpowers-hybrid delegated worker",
+        "mode": "primary",
+        "permissions": [{"action": a, "resource": r, "effect": e} for a, r, e in rules],
+    }
+
+
+def opencode_config_content(args: argparse.Namespace, env: Mapping[str, str]) -> str:
+    """Add the worker agent to any config the user already passes in the variable."""
+    raw = env.get("OPENCODE_CONFIG_CONTENT", "").strip()
+    config = json.loads(raw) if raw else {}
+    if not isinstance(config, dict) or not isinstance(config.get("agents", {}), dict):
+        raise ValueError("OPENCODE_CONFIG_CONTENT must be a JSON object with an object 'agents'.")
+    config["agents"] = {**config.get("agents", {}), OPENCODE_AGENT: build_opencode_agent(args.access, args.add_dir)}
+    return json.dumps(config, separators=(",", ":"))
+
+
+def opencode_state_dirs(env: Mapping[str, str]) -> list[str]:
+    home = Path(env.get("HOME") or Path.home())
+    dirs = []
+    for variable, default in OPENCODE_STATE_DIRS:
+        base = Path(env[variable]) if env.get(variable) else home.joinpath(*default)
+        dirs.append(str(base / "opencode"))
+    return dirs
+
+
+def build_bwrap_args(args: argparse.Namespace, env: Mapping[str, str]) -> list[str]:
+    """Read-only root, private /tmp, writable opencode state, and the worktree per access.
+
+    The network stays shared because the worker must reach its provider. A new PID
+    namespace ends every process the worker started when it exits or is killed.
+    """
+    cmd = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    for state_dir in opencode_state_dirs(env):
+        cmd.extend(["--bind", state_dir, state_dir])
+    if args.access == "workspace-write":
+        cmd.extend(["--bind", args.cwd, args.cwd])
+        for extra_dir in args.add_dir:
+            cmd.extend(["--bind", extra_dir, extra_dir])
+    else:
+        # A worktree under /tmp would be hidden by the private /tmp.
+        cmd.extend(["--ro-bind", args.cwd, args.cwd])
+    cmd.extend(["--unshare-pid", "--die-with-parent", "--chdir", args.cwd])
+    return cmd
+
+
+def opencode_model(args: argparse.Namespace) -> str:
+    """opencode selects effort as a model variant: provider/model#variant."""
+    return f"{args.model}#{args.effort}" if args.effort else args.model
+
+
 def build_command(
     args: argparse.Namespace,
     binary: str,
     prompt_text: str,
+    *,
+    bwrap: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[list[str], str | None]:
     if args.harness == "codex":
         cmd = [
@@ -296,6 +399,26 @@ def build_command(
             cmd.extend(["--add-dir", extra_dir])
         return cmd, prompt_text
 
+    if args.harness == "opencode":
+        cmd = [bwrap or "bwrap", *build_bwrap_args(args, os.environ if env is None else env), "--", binary]
+        cmd.extend(
+            [
+                "run",
+                # The shared background service would ignore the worker's config.
+                "--standalone",
+                "--format",
+                "json",
+                "--title",
+                OPENCODE_TITLE,
+                "--archived",
+                "--agent",
+                OPENCODE_AGENT,
+                "--model",
+                opencode_model(args),
+            ]
+        )
+        return cmd, prompt_text
+
     raise ValueError(f"Unsupported harness: {args.harness}")
 
 
@@ -308,13 +431,22 @@ def build_child_env(args: argparse.Namespace, env: Mapping[str, str], depth: int
         if args.effort:
             # This variable takes precedence over --effort.
             child_env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
+    if args.harness == "opencode":
+        child_env["OPENCODE_CONFIG_CONTENT"] = opencode_config_content(args, env)
+        child_env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
     return child_env
 
 
+def sandbox_binaries(args: argparse.Namespace) -> tuple[str, ...]:
+    if args.harness == "opencode":
+        return OPENCODE_SANDBOX_BINARIES
+    if args.harness == "claude" and args.access == "workspace-write":
+        return CLAUDE_SANDBOX_BINARIES
+    return ()
+
+
 def missing_sandbox_binaries(args: argparse.Namespace, env: Mapping[str, str]) -> list[str]:
-    if args.harness != "claude" or args.access != "workspace-write":
-        return []
-    return [name for name in CLAUDE_SANDBOX_BINARIES if not shutil.which(name, path=env.get("PATH", ""))]
+    return [name for name in sandbox_binaries(args) if not shutil.which(name, path=env.get("PATH", ""))]
 
 
 def resolve_binary(harness: str, env: Mapping[str, str]) -> str | None:
@@ -562,6 +694,94 @@ def parse_claude_output(
     return True, "completed", response, observed_model, warnings, None
 
 
+def _opencode_refusal(part: dict) -> str | None:
+    """Return a tool call refused by opencode itself, not a command that failed."""
+    if part.get("type") != "tool":
+        return None
+    state = part.get("state")
+    if not isinstance(state, dict) or state.get("status") != "error":
+        return None
+    error = state.get("error")
+    if not isinstance(error, str) or not OPENCODE_BLOCKED_TOOL_ERROR.match(error):
+        return None
+    tool_input = state.get("input") if isinstance(state.get("input"), dict) else {}
+    target = next(
+        (str(tool_input[key]) for key in ("path", "command", "pattern", "url", "agent", "id") if tool_input.get(key)),
+        "no target reported",
+    )
+    return f"opencode refused {part.get('tool', 'unknown tool')} ({target}): {error.splitlines()[0]}"
+
+
+def parse_opencode_output(
+    stdout_text: str,
+) -> tuple[bool, str, str | None, str | None, list[str], str | None]:
+    """Return (agent_response_ok, status, clean_response, observed_model, permission_warnings, error).
+
+    No opencode event names the served model, so observed_model is always None.
+    """
+    warnings: list[str] = []
+    stream_errors: list[str] = []
+    errors: list[str] = []
+    texts: dict[str, list[str]] = {}
+    last_text_message: str | None = None
+    finish_reason: str | None = None
+
+    for line_number, line in enumerate(stdout_text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            stream_errors.append(f"Malformed opencode JSON at line {line_number}.")
+            continue
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            stream_errors.append(f"Invalid opencode event at line {line_number}.")
+            continue
+        part = event.get("part") if isinstance(event.get("part"), dict) else {}
+        ev_type = event["type"]
+        if ev_type == "tool_use":
+            refusal = _opencode_refusal(part)
+            if refusal:
+                warnings.append(refusal)
+        elif ev_type == "text" and isinstance(part.get("text"), str):
+            message = str(part.get("messageID"))
+            texts.setdefault(message, []).append(part["text"])
+            last_text_message = message
+        elif ev_type == "step_finish":
+            finish_reason = part.get("reason") if isinstance(part.get("reason"), str) else "unknown"
+        elif ev_type == "error":
+            error = event.get("error")
+            if isinstance(error, dict):
+                errors.append(str(error.get("message") or error.get("type") or "opencode error"))
+            else:
+                errors.append(str(error or "opencode error"))
+
+    joined = "".join(texts[last_text_message]) if last_text_message is not None else ""
+    response = joined if joined.strip() else None
+
+    if warnings:
+        return (
+            False,
+            "permission_blocked",
+            response,
+            None,
+            warnings,
+            "One or more tool actions were refused in headless opencode.",
+        )
+    if errors:
+        return False, "failed", None, None, warnings, "; ".join(errors)
+    if stream_errors:
+        return False, "invalid_output", None, None, warnings, "; ".join(stream_errors)
+    if finish_reason is None:
+        return False, "invalid_output", None, None, warnings, "opencode finished no step."
+    if finish_reason == "tool-calls":
+        return False, "invalid_output", None, None, warnings, "opencode stopped after tool calls without an answer."
+    if response is None:
+        return False, "invalid_output", None, None, warnings, "opencode returned an empty response."
+    return True, "completed", response, None, warnings, None
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -707,6 +927,66 @@ def _detect_agy_quota(stdout_text: str, stderr_text: str, now: datetime) -> Quot
     return QuotaSignal(kind, "account", message, parse_reset_time(message, now) or _parse_retry_delay(message, now))
 
 
+def _detect_opencode_quota(stdout_text: str, now: datetime, model: str) -> QuotaSignal | None:
+    failure: dict | None = None
+    for event in _json_events(stdout_text):
+        if event.get("type") in ("error", "retry") and isinstance(event.get("error"), dict):
+            failure = event
+        elif event.get("type") in ("text", "step_finish"):
+            # The provider answered after the retry, so that failure did not end the run.
+            failure = None
+    if failure is None:
+        return None
+    error = failure["error"]
+    kind_name = error.get("type")
+    message = str(error.get("message") or kind_name)
+    model_id = model.partition("#")[0]
+    if kind_name in OPENCODE_USAGE_LIMIT_TYPES:
+        kind = "usage_limit"
+    elif kind_name == OPENCODE_RATE_LIMIT_TYPE:
+        kind = "rate_limit"
+    else:
+        return None
+    # Each opencode provider has its own account and limits.
+    if kind_name == "provider.model-budget-limit":
+        scope = f"model:{model_id}"
+    else:
+        scope = f"provider:{model_id.partition('/')[0]}"
+    reset = None
+    retry_ms = error.get("retryAfterMs")
+    next_retry = failure.get("nextRetryAt")
+    try:
+        if _is_number(retry_ms) and retry_ms >= 0:
+            reset = now + timedelta(milliseconds=retry_ms)
+        elif _is_number(next_retry):
+            reset = max(now, datetime.fromtimestamp(next_retry / 1000, timezone.utc))
+    except (ValueError, OverflowError, OSError):
+        reset = None
+    return QuotaSignal(kind, scope, message, reset or parse_reset_time(message, now))
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def opencode_retry_stop(line: str) -> str | None:
+    """Return why to stop a worker that opencode keeps retrying, or None to let it run."""
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(event, dict) or event.get("type") != "retry" or not isinstance(event.get("error"), dict):
+        return None
+    attempt = event.get("attempt")
+    if not isinstance(attempt, int):
+        return None
+    error = event["error"]
+    limit = OPENCODE_RATE_LIMIT_ATTEMPTS if error.get("type") == OPENCODE_RATE_LIMIT_TYPE else OPENCODE_RETRY_ATTEMPTS
+    if attempt < limit:
+        return None
+    return f"opencode was still retrying at attempt {attempt}: {error.get('message') or error.get('type')}"
+
+
 def detect_quota(args: argparse.Namespace, stdout_text: str, stderr_text: str) -> tuple[str, dict] | None:
     """Return the CLI message and the envelope fields when a limit ended the run."""
     now = _utc_now()
@@ -714,6 +994,8 @@ def detect_quota(args: argparse.Namespace, stdout_text: str, stderr_text: str) -
         signal_ = _detect_codex_quota(stdout_text, now)
     elif args.harness == "claude":
         signal_ = _detect_claude_quota(stdout_text, now)
+    elif args.harness == "opencode":
+        signal_ = _detect_opencode_quota(stdout_text, now, args.model)
     else:
         signal_ = _detect_agy_quota(stdout_text, stderr_text, now)
     if signal_ is None:
@@ -760,6 +1042,81 @@ def _terminate_process_group(proc: subprocess.Popen) -> tuple[str, str]:
         # EOF and the exit of the group leader do not imply the group is gone.
         signal_group(signal.SIGKILL)
     return stdout_text or "", stderr_text or ""
+
+
+def _run_watched(
+    proc: subprocess.Popen, stdin_text: str | None, timeout: float, watch,
+) -> tuple[str, str, bool, str | None]:
+    """Like communicate(), but read stdout as it arrives and stop when watch() returns a reason.
+
+    Return (stdout, stderr, timed_out, stop_reason).
+    """
+    out_lines: list[str] = []
+    err_chunks: list[str] = []
+    stop = threading.Event()
+    reason: list[str] = []
+
+    def read_stdout() -> None:
+        for line in proc.stdout:
+            out_lines.append(line)
+            if not reason:
+                found = watch(line)
+                if found:
+                    reason.append(found)
+                    stop.set()
+
+    def read_stderr() -> None:
+        err_chunks.append(proc.stderr.read())
+
+    def write_stdin() -> None:
+        try:
+            if stdin_text is not None:
+                proc.stdin.write(stdin_text)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    threads = [threading.Thread(target=target, daemon=True) for target in (read_stdout, read_stderr)]
+    if proc.stdin is not None:
+        threads.append(threading.Thread(target=write_stdin, daemon=True))
+    for thread in threads:
+        thread.start()
+
+    deadline = time.monotonic() + timeout if timeout else None
+    timed_out = False
+    while proc.poll() is None:
+        if stop.wait(0.05):
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            timed_out = True
+            break
+
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+    # A process outside the original group can still hold a pipe open.
+    for thread in threads:
+        thread.join(timeout=2.0)
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
+    return "".join(out_lines), "".join(err_chunks), timed_out, reason[0] if reason else None
 
 
 def _make_envelope(
@@ -914,10 +1271,15 @@ def run_delegation(
         )
     missing = missing_sandbox_binaries(args, active_env)
     if missing:
+        if args.harness == "opencode":
+            reason = "opencode runs inside a bwrap sandbox"
+            packages = "the bubblewrap package"
+        else:
+            reason = "Claude workspace-write requires the Bash sandbox"
+            packages = "the bubblewrap and socat packages"
         return finish(
             EXIT_MISSING_BINARY, "missing_binary",
-            f"Claude workspace-write requires the Bash sandbox; missing: {', '.join(missing)}. "
-            "Install the bubblewrap and socat packages. The worker was not launched.",
+            f"{reason}; missing: {', '.join(missing)}. Install {packages}. The worker was not launched.",
         )
 
     try:
@@ -929,8 +1291,19 @@ def run_delegation(
     except (OSError, ValueError, RuntimeError) as exc:
         return finish(EXIT_INVALID_ARGS, "invalid_args", f"Invalid artifact path: {exc}")
 
-    cmd, stdin_text = build_command(args, str(Path(binary).absolute()), prompt_text)
-    child_env = build_child_env(args, active_env, depth)
+    try:
+        child_env = build_child_env(args, active_env, depth)
+        bwrap = shutil.which("bwrap", path=active_env.get("PATH", "")) if args.harness == "opencode" else None
+        if args.harness == "opencode":
+            if "#" in args.model and args.effort:
+                raise ValueError("--effort cannot be combined with a #variant in --model.")
+            for state_dir in opencode_state_dirs(active_env):
+                Path(state_dir).mkdir(parents=True, exist_ok=True)
+        cmd, stdin_text = build_command(
+            args, str(Path(binary).absolute()), prompt_text, bwrap=bwrap, env=active_env,
+        )
+    except (OSError, ValueError) as exc:
+        return finish(EXIT_INVALID_ARGS, "invalid_args", f"Invalid input: {exc}")
     try:
         proc = subprocess.Popen(
             cmd,
@@ -947,8 +1320,14 @@ def run_delegation(
         return finish(EXIT_FAILED, "failed", f"Could not launch {args.harness}: {exc}")
 
     timed_out = False
+    stop_reason: str | None = None
     try:
-        stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=args.timeout or None)
+        if args.harness == "opencode":
+            stdout_text, stderr_text, timed_out, stop_reason = _run_watched(
+                proc, stdin_text, args.timeout, opencode_retry_stop,
+            )
+        else:
+            stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=args.timeout or None)
     except subprocess.TimeoutExpired:
         timed_out = True
         stdout_text, stderr_text = _terminate_process_group(proc)
@@ -961,7 +1340,7 @@ def run_delegation(
 
     stdout_text = stdout_text or ""
     stderr_text = stderr_text or ""
-    process_ok = not timed_out and proc.returncode == 0
+    process_ok = not timed_out and stop_reason is None and proc.returncode == 0
     try:
         _write_raw_log(log_path, stdout_text, stderr_text)
     except OSError as exc:
@@ -984,6 +1363,8 @@ def run_delegation(
             agent_ok, status, response, model, warnings, error = parse_agy_output(stdout_text, stderr_text)
         elif args.harness == "claude":
             agent_ok, status, response, model, warnings, error = parse_claude_output(stdout_text)
+        elif args.harness == "opencode":
+            agent_ok, status, response, model, warnings, error = parse_opencode_output(stdout_text)
         else:
             agent_ok, status, response, model, warnings, error = parse_codex_output(
                 stdout_text, stderr_text, output_path,
@@ -1004,6 +1385,12 @@ def run_delegation(
             EXIT_QUOTA_EXHAUSTED, "quota_exhausted", message,
             process_ok=process_ok, returncode=proc.returncode,
             observed_model=model, warnings=warnings, quota=quota,
+        )
+
+    if stop_reason is not None and status != "permission_blocked":
+        return finish(
+            EXIT_FAILED, "failed", stop_reason,
+            returncode=proc.returncode, observed_model=model, warnings=warnings,
         )
 
     if status == "permission_blocked":

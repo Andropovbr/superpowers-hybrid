@@ -1,8 +1,8 @@
 # superpowers-hybrid (V1)
 
 Minimal, globally installable complementary layer over **Superpowers** enabling
-human-gated delegation between **Codex**, **Antigravity (`agy`)**, and
-**Claude Code** on Linux/WSL. Any of the three can be the controller or a worker.
+human-gated delegation between **Codex**, **Antigravity (`agy`)**, **Claude Code**,
+and **opencode** on Linux/WSL. Any of the four can be the controller or a worker.
 
 Superpowers remains completely untouched and continues to own brainstorming,
 planning, git worktrees, TDD, briefs, review packages, verification, and the
@@ -17,11 +17,14 @@ resulting Superpowers commit ranges and artifacts.
 
 - **`skills/superpowers-hybrid/`** — Single canonical skill source shared by
   Codex (symlink in `~/.agents/skills/superpowers-hybrid`), Claude Code (symlink in
-  `~/.claude/skills/superpowers-hybrid`), and Antigravity (native plugin via root
-  `plugin.json`). Handles dynamic model discovery,
+  `~/.claude/skills/superpowers-hybrid`), opencode (symlink in
+  `~/.config/opencode/skills/superpowers-hybrid`), and Antigravity (native plugin via
+  root `plugin.json`). Handles dynamic model discovery,
   session review frequency (`per-task`, `per-group`, `final-only`), human gates,
   and ledger-compatible resumption (`hybrid-session.md` alongside untouched
   `progress.md`).
+- **`opencode/agents/hybrid-reader.md`** — Read-only agent for opencode native
+  subagents, linked into `~/.config/opencode/agents/`.
 - **`bin/delegate-cli`** — Stateless Python 3.10+ stdlib CLI invocation adapter
   linked once into `~/.local/bin/delegate-cli`. Performs **no** routing,
   **no** Git commands, **no** ledger access, **no** scheduling, and **no**
@@ -58,7 +61,9 @@ python3 scripts/install.py uninstall
   invocation (`allow_implicit_invocation: false`); Antigravity supports explicit
   opt-in plus native `agy plugin disable/enable superpowers-hybrid`; Claude Code
   loads it only when you type `/superpowers-hybrid`
-  (`disable-model-invocation: true`).
+  (`disable-model-invocation: true`). opencode honors the same field: the skill is
+  hidden from the model's list. Mention `@superpowers-hybrid` in your prompt; the
+  model then loads it with its `skill` tool.
 - **Precedence:** Session prompt (`superpowers-hybrid on|off`, routing, review
   frequency) > optional `<repo>/.superpowers-hybrid.json` > optional
   `~/.config/superpowers-hybrid/config.json` > skill defaults.
@@ -176,6 +181,10 @@ operation that still lacks evidence remains inconclusive.
   `workspace-write`, the OS sandbox covers Bash but not the `Edit` and `Write` tools.
 - The smoke test exercises file writes in a disposable repository. Hybrid
   implementers leave Git metadata writes to the controller.
+- opencode has no sandbox of its own. `delegate-cli` runs it inside `bwrap` in both
+  access modes, so `bwrap` is required. The worker keeps network access and can write
+  opencode's own data directories. Its quota detection relies on opencode's error
+  types and was verified only against an OpenAI-compatible provider.
 - Timeout cleanup covers the original subprocess group. Descendants that move
   into another group or session can survive.
 - `SUPERPOWERS_HYBRID_DEPTH` prevents accidental recursive delegation and is not

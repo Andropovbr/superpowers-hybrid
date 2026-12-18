@@ -62,16 +62,21 @@ class SkillValidationTests(unittest.TestCase):
         agy_bin = shutil.which("agy")
         if agy_bin:
             proc = subprocess.run(
-                [agy_bin, "plugin", "validate", str(REPO_ROOT), "--strict"],
+                [agy_bin, "plugin", "validate", str(REPO_ROOT), "--json"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(
-                proc.returncode,
-                0,
-                f"agy plugin validate failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
-            )
+            self.assertEqual(proc.returncode, 0, f"agy plugin validate failed:\n{proc.stdout}\n{proc.stderr}")
+            findings = json.loads(proc.stdout)["findings"]
+            # The repo root is also the plugin root. agy reads the contributor guide
+            # AGENTS.md as a misplaced plugin rule; it is meant for agents working here.
+            unexpected = [
+                item for item in findings
+                if item["severity"] != "note"
+                and not (item["file"] == "AGENTS.md" and item["message"].startswith("never loaded:"))
+            ]
+            self.assertEqual(unexpected, [], "agy plugin validate reported warnings or errors")
 
     def test_skill_frontmatter_size_budget_and_explicit_activation(self):
         self.assertTrue(SKILL_MD.is_file(), "SKILL.md must exist")
@@ -155,9 +160,21 @@ class SkillValidationTests(unittest.TestCase):
         for term in ("`Agent`", "explicit `model`", "`effort`", "`tools`", "`claude`"):
             self.assertIn(term, section)
 
+    def test_opencode_native_dispatch_uses_the_reader_agent_and_cli_for_writers(self):
+        section = self._section(SKILL_MD, "4. Hybrid Dispatch Rules")
+        self.assertIn("In **opencode**", section)
+        for term in ("`subagent`", "explicit `model`", "`delegate-cli`"):
+            self.assertIn(term, section)
+        native = self._section(ROUTING_MD, "opencode native subagents")
+        for term in ("`hybrid-reader`", "`opencode debug agents`", "`bwrap`", "no OS sandbox",
+                     "`subagent` deny", "`explore`"):
+            self.assertIn(term, native)
+        discovery = self._section(ROUTING_MD, "1. Dynamic Model Discovery")
+        self.assertIn("`opencode models`", discovery)
+
     def test_contract_documents_claude_target_and_sandbox_requirement(self):
         contract = " ".join((SKILL_DIR / "references" / "cli-contract.md").read_text(encoding="utf-8").split())
-        self.assertIn("--harness <codex|agy|claude>", contract)
+        self.assertIn("--harness <codex|agy|claude|opencode>", contract)
         self.assertIn("`socat`", contract)
         self.assertNotIn("no `claude` target", " ".join(SKILL_MD.read_text(encoding="utf-8").split()))
 
@@ -208,7 +225,7 @@ class SkillValidationTests(unittest.TestCase):
 
     def test_workers_are_forbidden_to_call_every_launcher(self):
         text = " ".join(SKILL_MD.read_text(encoding="utf-8").split())
-        self.assertEqual(text.count("`delegate-cli`, `delegate-chain`, `codex`, `agy`, or `claude`"), 2)
+        self.assertEqual(text.count("`delegate-cli`, `delegate-chain`, `codex`, `agy`, `claude`, or `opencode`"), 2)
 
     def _chain_module(self):
         loader = importlib.machinery.SourceFileLoader("chain_docs", str(REPO_ROOT / "bin" / "delegate-chain"))

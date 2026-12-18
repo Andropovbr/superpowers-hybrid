@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DELEGATE_CLI_SRC = REPO_ROOT / "bin" / "delegate-cli"
 DELEGATE_CHAIN_SRC = REPO_ROOT / "bin" / "delegate-chain"
 SKILL_SRC = REPO_ROOT / "skills" / PLUGIN_NAME
+OPENCODE_READER_SRC = REPO_ROOT / "opencode" / "agents" / "hybrid-reader.md"
 
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -28,14 +29,21 @@ DEFAULT_CONFIG = {
 }
 
 
-def _targets(home: Path, bin_dir: Path | None) -> tuple[Path, Path, Path, Path, Path]:
+def _targets(home: Path, bin_dir: Path | None) -> tuple[Path, Path, Path, Path, Path, Path, Path]:
     resolved_bin = bin_dir if bin_dir is not None else (home / ".local" / "bin")
     cli_link = resolved_bin / "delegate-cli"
     chain_link = resolved_bin / "delegate-chain"
     codex_skill_link = home / ".agents" / "skills" / PLUGIN_NAME
     claude_skill_link = home / ".claude" / "skills" / PLUGIN_NAME
+    # opencode also reads the two links above, unless OPENCODE_DISABLE_CLAUDE_CODE is set.
+    opencode_skill_link = home / ".config" / "opencode" / "skills" / PLUGIN_NAME
+    # Read-only agent for opencode native subagents.
+    opencode_reader_link = home / ".config" / "opencode" / "agents" / "hybrid-reader.md"
     config_file = home / ".config" / PLUGIN_NAME / "config.json"
-    return cli_link, chain_link, codex_skill_link, claude_skill_link, config_file
+    return (
+        cli_link, chain_link, codex_skill_link, claude_skill_link, opencode_skill_link,
+        opencode_reader_link, config_file,
+    )
 
 
 def _ensure_symlink(link_path: Path, target: Path, *, force: bool, dry_run: bool) -> str:
@@ -124,13 +132,17 @@ def install_all(
     init_config: bool = False,
 ) -> dict:
     home_dir = Path(home) if home is not None else Path.home()
-    cli_link, chain_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
+    (
+        cli_link, chain_link, codex_link, claude_link, opencode_link, reader_link, config_file,
+    ) = _targets(home_dir, bin_dir)
 
     # Detect collisions at every destination before changing any link.
     cli_state = _ensure_symlink(cli_link, DELEGATE_CLI_SRC, force=force, dry_run=True)
     chain_state = _ensure_symlink(chain_link, DELEGATE_CHAIN_SRC, force=force, dry_run=True)
     codex_state = _ensure_symlink(codex_link, SKILL_SRC, force=force, dry_run=True)
     claude_state = _ensure_symlink(claude_link, SKILL_SRC, force=force, dry_run=True)
+    opencode_state = _ensure_symlink(opencode_link, SKILL_SRC, force=force, dry_run=True)
+    reader_state = _ensure_symlink(reader_link, OPENCODE_READER_SRC, force=force, dry_run=True)
     for source in (DELEGATE_CLI_SRC, DELEGATE_CHAIN_SRC):
         if dry_run or not source.is_file():
             continue
@@ -143,6 +155,8 @@ def install_all(
         chain_state = _ensure_symlink(chain_link, DELEGATE_CHAIN_SRC, force=force, dry_run=False)
         codex_state = _ensure_symlink(codex_link, SKILL_SRC, force=force, dry_run=False)
         claude_state = _ensure_symlink(claude_link, SKILL_SRC, force=force, dry_run=False)
+        opencode_state = _ensure_symlink(opencode_link, SKILL_SRC, force=force, dry_run=False)
+        reader_state = _ensure_symlink(reader_link, OPENCODE_READER_SRC, force=force, dry_run=False)
 
     config_state = "skipped"
     if init_config:
@@ -169,6 +183,8 @@ def install_all(
         "delegate_chain": {"path": str(chain_link), "status": chain_state},
         "codex_skill": {"path": str(codex_link), "status": codex_state},
         "claude_skill": {"path": str(claude_link), "status": claude_state},
+        "opencode_skill": {"path": str(opencode_link), "status": opencode_state},
+        "opencode_reader_agent": {"path": str(reader_link), "status": reader_state},
         "antigravity_plugin": agy_result,
         "config": {"path": str(config_file), "status": config_state},
     }
@@ -183,12 +199,16 @@ def uninstall_all(
     dry_run: bool = False,
 ) -> dict:
     home_dir = Path(home) if home is not None else Path.home()
-    cli_link, chain_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
+    (
+        cli_link, chain_link, codex_link, claude_link, opencode_link, reader_link, config_file,
+    ) = _targets(home_dir, bin_dir)
 
     cli_state = _remove_owned_symlink(cli_link, DELEGATE_CLI_SRC, dry_run=dry_run)
     chain_state = _remove_owned_symlink(chain_link, DELEGATE_CHAIN_SRC, dry_run=dry_run)
     codex_state = _remove_owned_symlink(codex_link, SKILL_SRC, dry_run=dry_run)
     claude_state = _remove_owned_symlink(claude_link, SKILL_SRC, dry_run=dry_run)
+    opencode_state = _remove_owned_symlink(opencode_link, SKILL_SRC, dry_run=dry_run)
+    reader_state = _remove_owned_symlink(reader_link, OPENCODE_READER_SRC, dry_run=dry_run)
 
     if skip_agy_plugin:
         agy_result = {"status": "skipped_by_flag"}
@@ -205,6 +225,8 @@ def uninstall_all(
         "delegate_chain": {"path": str(chain_link), "status": chain_state},
         "codex_skill": {"path": str(codex_link), "status": codex_state},
         "claude_skill": {"path": str(claude_link), "status": claude_state},
+        "opencode_skill": {"path": str(opencode_link), "status": opencode_state},
+        "opencode_reader_agent": {"path": str(reader_link), "status": reader_state},
         "antigravity_plugin": agy_result,
         "config": {"path": str(config_file), "status": "preserved"},
     }
@@ -217,7 +239,9 @@ def check_status(
     agy_bin: str | None = None,
 ) -> dict:
     home_dir = Path(home) if home is not None else Path.home()
-    cli_link, chain_link, codex_link, claude_link, config_file = _targets(home_dir, bin_dir)
+    (
+        cli_link, chain_link, codex_link, claude_link, opencode_link, reader_link, config_file,
+    ) = _targets(home_dir, bin_dir)
 
     def _inspect_link(link_path: Path, expected: Path) -> str:
         if link_path.is_symlink():
@@ -248,6 +272,14 @@ def check_status(
         "claude_skill": {
             "path": str(claude_link),
             "status": _inspect_link(claude_link, SKILL_SRC),
+        },
+        "opencode_skill": {
+            "path": str(opencode_link),
+            "status": _inspect_link(opencode_link, SKILL_SRC),
+        },
+        "opencode_reader_agent": {
+            "path": str(reader_link),
+            "status": _inspect_link(reader_link, OPENCODE_READER_SRC),
         },
         "config": {
             "path": str(config_file),

@@ -57,3 +57,53 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
   its own `.gitignore`, because `sdd-workspace` requires an existing plan file.
 - Config chains are proposals until approved at Gate 1. The controller then passes them
   as `--candidate`, so a later config edit cannot change the approved route.
+
+## opencode (approved 2026-12-18)
+
+- `delegate-cli` runs the whole `opencode run` inside `bwrap` in both access modes:
+  `/` read-only, a private `/tmp`, network kept, and writable binds only for
+  opencode's data, state and cache directories. `workspace-write` also binds `--cwd`
+  and each `--add-dir`. In `read-only` the worktree stays read-only, so the OS backs
+  the tool policy. Without `bwrap`, it returns `missing_binary` and does not launch.
+- Workers pass `--standalone`, because the shared background service would ignore the
+  worker's environment and config.
+- Access is a generated agent in `OPENCODE_CONFIG_CONTENT` that starts with `* * deny`
+  and allows only `read`, `glob`, `grep` (plus `edit` and `shell` for
+  `workspace-write`), with `external_directory` denied. The project cannot widen it,
+  because agent rules from that variable come last.
+- No `--auto`: an `ask` rule is then rejected and reported, never approved.
+
+## opencode as controller (phase 1, 2026-12-18)
+
+- The installer adds a third skill link, `~/.config/opencode/skills/superpowers-hybrid`.
+  opencode already reads the Claude and Codex links, but the native one survives
+  `OPENCODE_DISABLE_CLAUDE_CODE`. The same skill in three sources registers once.
+- Native read-only subagents use `hybrid-reader`, an agent file in
+  `opencode/agents/` that the installer links into `~/.config/opencode/agents/`.
+- Native opencode writers are not offered by default: without an OS sandbox they go
+  through `delegate-cli`. A native writer needs the human to accept the limit at Gate 1.
+- `AGENTS.MD` was renamed to `AGENTS.md`, the name agents look for on a case-sensitive
+  filesystem. The repo root is also the agy plugin root, so `agy plugin validate
+  --strict` now warns that this file is a misplaced plugin rule. The skill test reads
+  `--json` and accepts only that warning.
+
+## opencode worker (phase 2, 2026-12-18)
+
+- `bwrap` adds `--unshare-pid` and `--die-with-parent`, and no `--new-session`, so a
+  timeout still reaches the whole worker through its process group and the PID
+  namespace ends descendants that called `setsid`. Network stays shared.
+- In `read-only` the worktree is bound read-only on top of the private `/tmp`, because
+  a worktree under `/tmp` would otherwise disappear inside the sandbox.
+- `--effort X` becomes `--model provider/model#X`. A `#` in `--model` together with
+  `--effort` is `invalid_args`.
+- The worker agent also denies `.env` reads (opencode's default asks, which `run`
+  rejects anyway) and allows each `--add-dir` through `external_directory`.
+- An existing `OPENCODE_CONFIG_CONTENT` is merged, not replaced, so a user who defines
+  providers there keeps them. Anything but a JSON object is `invalid_args`.
+- `delegate-cli` reads opencode's stdout as it arrives. It stops the worker at the third
+  `provider.rate-limit` attempt (`quota_exhausted`, `rate_limit`) and at the sixth
+  attempt of any other retried error (`failed`). Both limits are constants.
+- opencode's own error types decide the quota kind. Usage-limit types use the scope
+  `provider:<id>`, except `provider.model-budget-limit`, which uses `model:<id>`.
+- `--archived` keeps worker sessions out of opencode's session lists; they still go to
+  its database. `--title` is fixed so no title request reaches the model.
