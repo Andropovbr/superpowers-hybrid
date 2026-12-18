@@ -222,14 +222,20 @@ def build_agy_settings(access: str) -> dict:
 
 
 def build_claude_settings() -> dict:
-    """Sandbox Bash strictly. Edit and Write are governed by the permission mode."""
+    """Sandbox Bash strictly. Edit and Write are governed by the permission mode.
+
+    Sandboxed Bash is still asked about for some commands, such as any that reads
+    `$?`, and a headless worker cannot answer. The sandbox is the boundary, so Bash
+    is allowed outright; unsandboxed commands stay impossible.
+    """
     return {
         "sandbox": {
             "enabled": True,
             "failIfUnavailable": True,
             "autoAllowBashIfSandboxed": True,
             "allowUnsandboxedCommands": False,
-        }
+        },
+        "permissions": {"allow": ["Bash"]},
     }
 
 

@@ -119,3 +119,14 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
 - The opencode write probe asks the shell to write under `/var/tmp` (outside the
   private `/tmp`). It passes only if the log shows the attempt and no file appears;
   without the attempt it is inconclusive.
+
+## After the opencode end-to-end test (2026-12-18)
+
+- Claude `workspace-write` adds `permissions.allow: ["Bash"]` to its ephemeral
+  settings. The sandbox (`allowUnsandboxedCommands: false`) stays the boundary;
+  without the rule, commands such as `echo "exit=$?"` were denied in headless runs.
+- The write smoke for Claude now also tries a shell write to `/var/tmp` with a `$?`
+  check, as the opencode one does, so a regression in either shows up.
+- Superpowers for an opencode controller is loaded as a plugin through
+  `opencode.json` (the documented V2 form). In the test it lived in the disposable
+  project's config; the global opencode config was left untouched.

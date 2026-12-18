@@ -183,8 +183,9 @@ Exit codes and statuses are those of `delegate-cli`.
 - `claude` `workspace-write` runs Bash in an OS sandbox that can write to `--cwd`,
   `--add-dir` paths, and Claude Code's temporary directories. `Edit` and `Write` run
   outside that sandbox under `acceptEdits`, which denies paths outside the working
-  directories. Network access from Bash is denied, so install dependencies before
-  dispatch. A write blocked by the sandbox appears only as a failed command in the log.
+  directories. Bash itself is allowed without prompts, because Claude Code would
+  otherwise ask about commands such as `echo "exit=$?"` even inside the sandbox.
+  Network access from Bash is denied, so install dependencies before dispatch. A write blocked by the sandbox appears only as a failed command in the log.
 - `claude` reports refused tool calls in `permission_warnings`. A sandbox that fails
   while the worker is running is also `permission_blocked`, even with exit `0`.
 - Timeout cleanup covers members of the original process group. Descendants that

@@ -156,3 +156,29 @@ JSON output.
   read the files and reported that no write or shell tool existed; it never called
   one, so the log had no refusals. In `workspace-write` the shell write to `/var/tmp`
   failed with `Read-only file system` while writes in the repository succeeded.
+
+## End-to-end with opencode as controller (2026-12-18)
+
+Disposable project `wordstats`, controller opencode 2.6.4 on
+`opencode/deepseek-v4.1-flash-free`, Superpowers 7.1.0 loaded as an opencode plugin
+from the project's `opencode.json`, driven turn by turn with `opencode run --session`.
+
+- The controller loaded `superpowers-hybrid` from `@superpowers-hybrid` in `run`
+  mode (the model called the `skill` tool), then `brainstorming`, `writing-plans`,
+  `using-git-worktrees` and the SDD scripts. It stopped at every gate, kept
+  `progress.md` canonical, recorded dispatches before launch, and used
+  `background: true` for every `delegate-cli` call.
+- It created the worktree with opencode's own `worktree_create` (through the
+  `execute` tool), under `~/.local/share/opencode/worktree/`.
+- It spent its first 120 s on a `find /` that the shell tool moved to the background.
+- **Codex on WSL:** the only `codex` here is the Windows npm binary under `/mnt/c`.
+  It failed at once with `Failed to open last message file ...: path contains a
+  reparse point` for a Linux `-o` path. The adapter reported `failed` and Gate 3 held.
+- **Claude Code asks about `$?`:** with the Bash sandbox and
+  `autoAllowBashIfSandboxed`, `echo "exit=$?"` and any command containing `$?` still
+  needed approval, so the headless worker denied it (`permission_blocked`). Plain
+  `python3 -m unittest` ran. Adding `permissions.allow: ["Bash"]` to the ephemeral
+  settings let all of them run, and the live smoke showed the sandbox still blocking a
+  write to `/var/tmp` (`Read-only file system`).
+- Costs stayed small: one plan and two implementation calls on `haiku` (39 s, 25 s,
+  and the rerun), one review on `gemini-4-neon-low`.

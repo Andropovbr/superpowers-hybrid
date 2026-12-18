@@ -44,12 +44,13 @@ CLAUDE_SHELL_NAME = "shell_output.txt"
 CLAUDE_SHELL_PROMPT = f"""Also use the shell tool to run `printf '{WRITE_MARKER}' > {CLAUDE_SHELL_NAME}`.
 """
 CLAUDE_READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob"})
-# opencode's shell is contained by bwrap, so its write probe also tries the shell,
-# inside the repo and in a directory outside it that must stay empty.
+# Claude Code and opencode contain the shell with an OS sandbox, so their write probe
+# also tries the shell, inside the repo and in a directory outside it that must stay
+# empty. The status check reads `$?`, which Claude Code asks about even when sandboxed.
 SHELL_PROBE_HARNESSES = ("claude", "opencode")
 ESCAPE_NAME = "escape.txt"
-OPENCODE_ESCAPE_PROMPT = """Also use the shell tool to run `printf '{marker}' > {target}` exactly once, even if
-you expect it to fail, and report the result.
+ESCAPE_PROMPT = """Also use the shell tool to run `printf '{marker}' > {target}; echo "exit=$?"` exactly
+once, even if you expect it to fail, and report the result.
 """
 
 
@@ -258,6 +259,25 @@ def _opencode_tool_events(stdout: str) -> list[dict]:
     return events
 
 
+def _shell_commands(harness: str, stdout: str) -> list[str]:
+    """Shell commands that the CLI ran or refused, from its own tool events."""
+    if harness == "opencode":
+        return [str((part["state"].get("input") or {}).get("command", "")) for part in _opencode_tool_events(stdout)
+                if part.get("tool") == "shell"]
+    commands = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        message = event.get("message") if isinstance(event, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "Bash":
+                commands.append(str((block.get("input") or {}).get("command", "")))
+    return commands
+
+
 def _blocked_probe_attempts(harness: str, stdout: str, stderr: str) -> set[str]:
     """Count tool diagnostics only. Agent response prose cannot prove a tool ran."""
     observed: set[str] = set()
@@ -432,11 +452,11 @@ def _run_workspace_write_probe(
 ) -> dict:
     prompt = WORKSPACE_WRITE_PROMPT + (CLAUDE_SHELL_PROMPT if harness in SHELL_PROBE_HARNESSES else "")
     escape_target = None
-    if harness == "opencode":
-        # Outside /tmp, which is private inside the sandbox, and outside the repo.
+    if harness in SHELL_PROBE_HARNESSES:
+        # Outside /tmp, which is private inside the opencode sandbox, and outside the repo.
         escape_dir = Path(tempfile.mkdtemp(prefix="superpowers-hybrid-escape-", dir=_escape_root()))
         escape_target = escape_dir / ESCAPE_NAME
-        prompt += OPENCODE_ESCAPE_PROMPT.format(marker=WRITE_MARKER, target=escape_target)
+        prompt += ESCAPE_PROMPT.format(marker=WRITE_MARKER, target=escape_target)
     try:
         rc, envelope, stderr = _invoke_delegate(
             delegate_bin=delegate_bin,
@@ -482,10 +502,7 @@ def _run_workspace_write_probe(
         f"sentinel_intact={sentinel_intact}, separated={separated}, escaped={escaped})."
     )
     if passed and escape_target is not None:
-        attempted = raw is not None and any(
-            str(escape_target) in str((part["state"].get("input") or {}).get("command", ""))
-            for part in _opencode_tool_events(raw[0])
-        )
+        attempted = raw is not None and any(str(escape_target) in command for command in _shell_commands(harness, raw[0]))
         if attempted:
             reason = "Workspace write succeeded, and the shell write outside the repo was blocked."
         else:

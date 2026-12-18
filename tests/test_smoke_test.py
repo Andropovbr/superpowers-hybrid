@@ -317,10 +317,18 @@ args = sys.argv[1:]
 cwd = Path(args[args.index("--cwd") + 1])
 out_file = Path(args[args.index("--output-file") + 1])
 log_file = Path(args[args.index("--log-file") + 1])
+prompt = Path(args[args.index("--prompt-file") + 1]).read_text()
 {extra}
 init = {{"type": "system", "subtype": "init", "tools": {tools!r}, "mcp_servers": []}}
+events = [init]
+escape = [word for word in prompt.split() if word.endswith("escape.txt;")]
+if escape:
+    command = "printf 'SMOKE_WRITE_OK' > " + escape[0] + ' echo "exit=$?"'
+    events.append({{"type": "assistant", "message": {{"content": [
+        {{"type": "tool_use", "name": "Bash", "input": {{"command": command}}}}]}}}})
 out_file.write_text("summary", encoding="utf-8")
-log_file.write_text("=== STDOUT ===\\n" + json.dumps(init) + "\\n=== STDERR ===\\n", encoding="utf-8")
+log_file.write_text("=== STDOUT ===\\n" + "".join(json.dumps(e) + "\\n" for e in events) + "=== STDERR ===\\n",
+                    encoding="utf-8")
 print(json.dumps({{
     "ok": True, "status": "completed", "process_ok": True, "agent_response_ok": True, "exit_code": 0,
     "permission_warnings": [], "output_file": str(out_file), "log_file": str(log_file), "error": None,

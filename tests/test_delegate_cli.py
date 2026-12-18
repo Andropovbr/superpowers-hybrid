@@ -723,11 +723,13 @@ sys.exit({exit_code})
         self.assertIn("Write", tools)
         self.assertIn("Bash", tools)
         self.assertNotIn("Agent", tools)
-        sandbox = json.loads(cmd[cmd.index("--settings") + 1])["sandbox"]
-        self.assertEqual(sandbox, {
+        settings = json.loads(cmd[cmd.index("--settings") + 1])
+        self.assertEqual(settings["sandbox"], {
             "enabled": True, "failIfUnavailable": True,
             "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
         })
+        # Commands such as `echo "exit=$?"` still ask for approval inside the sandbox.
+        self.assertEqual(settings["permissions"], {"allow": ["Bash"]})
         self.assertEqual(cmd[cmd.index("--add-dir") + 1], "/tmp/extra")
 
     def test_success_separates_log_and_response_and_reports_served_model(self):
