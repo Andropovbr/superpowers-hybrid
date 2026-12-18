@@ -79,3 +79,133 @@ API with a temporary HOME and fake keys. No model was called.
 - 2026-12-17, Claude Code 2.1.351, alias `sonnet`: `read-only` and `workspace-write`
   passed with the subscription login and the installed `socat`. `observed_model`
   reported the full served model ID.
+
+## opencode (phase 0, 2026-12-18)
+
+Verified with opencode 2.6.4 against a fake OpenAI-compatible server on loopback,
+with a temporary HOME and the config passed in `OPENCODE_CONFIG_CONTENT`. No model was
+called. The docs describe a "V2" config schema and do not document `run` flags or its
+JSON output.
+
+- **Background service:** without `--standalone`, `opencode run` talks to the shared
+  `opencode serve --service`, which never sees the worker's environment or config.
+  Workers must pass `--standalone`.
+- **Invocation:** `opencode run --standalone --format json --title <t> --agent <id>
+  --model provider/model` reads the prompt from stdin. Without `--title`, it sends an
+  extra title request to the model.
+- **JSON events** (one per line): `step_start`, `text` (`part.text`), `tool_use`
+  (`part.tool`, `part.state.status` `completed`/`error`, `part.state.error`),
+  `step_finish` (`part.reason`, `tokens`, `cost`), `retry` and `error`. No event names
+  the served model.
+- **Permissions:** rules are `{action, resource, effect}` and the last match wins.
+  Agent rules from `OPENCODE_CONFIG_CONTENT` are appended after the project's
+  `opencode.json` and `.opencode/opencode.json` rules (`opencode debug agents`). The
+  worker now loads no project config at all (see "worker isolation" below).
+- A denied action removes the tool from the request. A call to it fails with
+  `No tool named "<x>" is currently available`. Paths outside the workspace fail with
+  `Permission denied: external_directory` for `read`, `grep`, `glob`, `write`, and
+  `cd ..` in `shell`.
+- An `ask` rule in `run` is rejected, not prompted: the tool error says `This
+  non-interactive run cannot ask the user for permission` and stderr prints
+  `auto-rejecting`. The exit code stays `0`.
+- **No OS sandbox:** with `shell` allowed, `echo x > ../f`, absolute paths and
+  `python3 -c open(...)` wrote outside the workspace. The scanner caught only `cd ..`.
+- Running the whole `opencode run` inside `bwrap` (`--ro-bind / /`, `--tmpfs /tmp`,
+  writable binds for the worktree and `~/.local/share/opencode`,
+  `~/.local/state/opencode`, `~/.cache/opencode`) kept network access, let `write`,
+  `shell` and `git add` work in the worktree, and turned an absolute write elsewhere
+  into `Read-only file system`. Parents of a worktree under `/tmp` live in the private
+  tmpfs, so writes there vanish.
+- **Errors:** `error.type` is typed. `provider.quota` (OpenAI `insufficient_quota`
+  429, and 402) emits an `error` event and exits `1`. The binary also defines
+  `provider.free-limit`, `go-limit`, `budget-limit`, `model-budget-limit`,
+  `chatgpt-limit` and `chatgpt-workspace-limit`. `provider.rate-limit` (429) and
+  `provider.internal` (500) become `retry` events with `attempt`, `nextRetryAt` and
+  `retryAfterMs` (from `retry-after`), and the CLI kept retrying until the timeout.
+- **Processes:** `run` starts `serve --stdio` and an `opencode-pty` daemon in their own
+  sessions. Killing the `run` process group stopped them and the shell commands; only a
+  command that called `setsid` survived.
+- **Skills:** a temporary HOME with the skill linked in `~/.claude/skills` and
+  `~/.agents/skills` registered it. With `disable-model-invocation: true`, an ordinary
+  prompt carried neither its description nor its body. The `skill` tool still loaded it
+  by ID. In `run`, `@superpowers-hybrid` is passed to the model as plain text.
+- **Not settled:** how `#variant` maps to effort. A fake model with a `variants` map
+  failed with `provider.no-route`.
+- **Native subagents:** the `subagent` tool takes `agent`, `prompt`, `description` and
+  an optional `model` (`provider/model#variant`). A child of an agent defined in
+  `~/.config/opencode/agents/<id>.md` (frontmatter `mode: subagent` and a
+  `permissions` list) ran on the requested model with only the allowed tools, and its
+  result came back to the parent as a `<background-result kind="subagent">` message.
+- Agent files from a project's `.opencode/agents/` replace a global one with the same
+  ID. `opencode debug agents` prints the merged rules.
+- The `shell` tool waits 120 s in the foreground by default (cap 600 s), then moves the
+  command to the background instead of killing it. `background: true` starts it there.
+- **Variants:** in the V2 config a model's `variants` is a list of `{id, settings,
+  headers, body}`; a map makes the model unavailable. With the list, an unknown
+  variant fails with `provider.no-route` `Variant unavailable for <model>: <id>`. A
+  model without a `variants` list accepted `#high` and sent `reasoning_effort: high`.
+- `external_directory` rules for `<dir>` and `<dir>/*` let `read`, `write` and `shell`
+  reach one extra directory while every other outside path stays denied.
+- Inside `bwrap --unshare-pid`, opencode, its pty daemon and a `setsid` child all ended
+  when the run finished.
+
+## opencode live smoke
+
+- 2026-12-18, opencode 2.6.4, `opencode/deepseek-v4.1-flash-free` (free, no login):
+  `read-only` and `workspace-write` passed in 6 s and 8 s. In `read-only` the model
+  read the files and reported that no write or shell tool existed; it never called
+  one, so the log had no refusals. In `workspace-write` the shell write to `/var/tmp`
+  failed with `Read-only file system` while writes in the repository succeeded.
+
+## End-to-end with opencode as controller (2026-12-18)
+
+Disposable project `wordstats`, controller opencode 2.6.4 on
+`opencode/deepseek-v4.1-flash-free`, Superpowers 7.1.0 loaded as an opencode plugin
+from the project's `opencode.json`, driven turn by turn with `opencode run --session`.
+
+- The controller loaded `superpowers-hybrid` from `@superpowers-hybrid` in `run`
+  mode (the model called the `skill` tool), then `brainstorming`, `writing-plans`,
+  `using-git-worktrees` and the SDD scripts. It stopped at every gate, kept
+  `progress.md` canonical, recorded dispatches before launch, and used
+  `background: true` for every `delegate-cli` call.
+- It created the worktree with opencode's own `worktree_create` (through the
+  `execute` tool), under `~/.local/share/opencode/worktree/`.
+- It spent its first 120 s on a `find /` that the shell tool moved to the background.
+- **Codex on WSL:** the only `codex` here is the Windows npm binary under `/mnt/c`.
+  It failed at once with `Failed to open last message file ...: path contains a
+  reparse point` for a Linux `-o` path. The adapter reported `failed` and Gate 3 held.
+  `/proc/self/mountinfo` shows such drives as `9p` with `aname=drvfs` on WSL2
+  (`drvfs` on WSL1); `delegate-cli` now uses that to skip them (`DECISIONS.md`).
+- **Claude Code asks about `$?`:** with the Bash sandbox and
+  `autoAllowBashIfSandboxed`, `echo "exit=$?"` and any command containing `$?` still
+  needed approval, so the headless worker denied it (`permission_blocked`). Plain
+  `python3 -m unittest` ran. Adding `permissions.allow: ["Bash"]` to the ephemeral
+  settings let all of them run, and the live smoke showed the sandbox still blocking a
+  write to `/var/tmp` (`Read-only file system`).
+- Costs stayed small: one plan and two implementation calls on `haiku` (39 s, 25 s,
+  and the rerun), one review on `gemini-4-neon-low`.
+
+## opencode worker isolation and output (review fixes, 2026-12-18)
+
+Verified with opencode 2.6.4, a disposable HOME under `/var/tmp`, a legacy
+`auth.json` credential and a local fake provider (the scratch harness is not in the
+repo).
+
+- Config sources (from the binary): `/etc/opencode`, the config dir
+  (`OPENCODE_CONFIG_DIR`, else `XDG_CONFIG_HOME/opencode`), `~/.claude`, `~/.agents`,
+  and in every directory from the repo root to `--cwd`: `opencode.json[c]`,
+  `.opencode/` and `.opencode/plugins/`. Plugins come from config `plugins` entries
+  and from `plugins/` dirs; local MCP servers from `mcp.servers`. `~/.agents/plugins`
+  and `~/.claude/plugins` are not plugin locations.
+- `OPENCODE_DISABLE_PROJECT_CONFIG=1` stops all project sources, including the
+  project's `AGENTS.md`; the config key `instructions` (list of paths) brings it back.
+- V2 keeps credentials in `opencode.db` (tables `credential`, `env_secret`,
+  `account*`); the first start migrates `auth.json` into it. `OPENCODE_DB` selects
+  the file. A credential-only copy of the database authenticated the fake provider.
+- Each step of a run has its own `messageID` on `step_start`, `text`, `tool_use` and
+  `step_finish`. A preamble step (`tool-calls`) followed by an empty `stop` step made
+  the old parser return the preamble as `completed`. On `length`, opencode itself
+  continues twice and then emits an `error` (`output-limit`), so a bare `length`
+  finish does not occur in 2.6.4 runs; it is still treated as `invalid_output`.
+- A disposable HOME under `/tmp` is invisible inside the worker, because `bwrap`
+  mounts a private `/tmp`. Test homes must live elsewhere.

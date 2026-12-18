@@ -1,4 +1,5 @@
 import contextlib
+import sqlite3
 import importlib.machinery
 import importlib.util
 import io
@@ -303,6 +304,67 @@ print(json.dumps({"type": "error", "message": "model rejected"}))
         self.assertFalse(result["agent_response_ok"])
         self.assertEqual(result["status"], "invalid_output")
         self.assertIn("model rejected", result["error"])
+
+    def _windows_mountinfo(self, windows_dir: Path) -> Path:
+        # Real WSL2 lines: the root is ext4, a Windows drive is 9p with aname=drvfs.
+        # The space in the mount point is escaped as \040, as the kernel writes it.
+        point = str(windows_dir.resolve()).replace(" ", "\\040")
+        mountinfo = self.root / "mountinfo"
+        mountinfo.write_text(
+            "85 69 8:48 / / rw,relatime - ext4 /dev/sdd rw,discard\n"
+            f"134 85 0:57 / {point} rw,noatime - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000\n",
+            encoding="utf-8",
+        )
+        return mountinfo
+
+    def test_windows_mount_detection_reads_drvfs_and_nested_mounts(self):
+        info = (
+            "1 0 8:1 / / rw - ext4 /dev/sdd rw\n"
+            "2 1 0:5 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\\n"
+            "3 2 0:6 / /mnt/c/linux rw - ext4 /dev/sde rw\n"
+            "4 1 0:7 / /mnt/d rw - drvfs D:\\134 rw\n"
+            "5 1 0:8 / /mnt/wsl rw - tmpfs none rw\n"
+            "6 1 0:9 / /mnt/my\\040drive rw - 9p E:\\134 rw,aname=drvfs\n"
+        )
+        self.assertTrue(self.mod.is_windows_mount("/mnt/c/Users/x/npm/codex", info))
+        self.assertTrue(self.mod.is_windows_mount("/mnt/d/tool", info))
+        self.assertTrue(self.mod.is_windows_mount("/mnt/my drive/tool", info))
+        self.assertFalse(self.mod.is_windows_mount("/mnt/c/linux/codex", info))
+        self.assertFalse(self.mod.is_windows_mount("/mnt/cc/codex", info))
+        self.assertFalse(self.mod.is_windows_mount("/mnt/wsl/codex", info))
+        self.assertFalse(self.mod.is_windows_mount("/usr/bin/codex", info))
+        self.assertFalse(self.mod.is_windows_mount("/usr/bin/codex", ""))
+
+    def test_windows_binary_on_path_is_skipped_for_a_linux_one(self):
+        windows_dir = self.root / "win dir"
+        linux_dir = self.root / "linux"
+        windows_dir.mkdir()
+        linux_dir.mkdir()
+        self.mod.MOUNTINFO = self._windows_mountinfo(windows_dir)
+        for directory in (windows_dir, linux_dir):
+            stub = directory / "codex"
+            stub.write_text("#!/bin/sh\n", encoding="utf-8")
+            stub.chmod(0o755)
+        env = {"PATH": f"{windows_dir}{os.pathsep}{linux_dir}"}
+        self.assertEqual(
+            self.mod.resolve_binary("codex", env), (str(linux_dir / "codex"), [str(windows_dir / "codex")])
+        )
+        override = {"PATH": "", "SUPERPOWERS_HYBRID_CODEX_BIN": str(windows_dir / "codex")}
+        self.assertEqual(self.mod.resolve_binary("codex", override), (None, [str(windows_dir / "codex")]))
+
+    def test_only_a_windows_binary_reports_missing_binary_without_launching(self):
+        windows_dir = self.root / "win"
+        windows_dir.mkdir()
+        self.mod.MOUNTINFO = self._windows_mountinfo(windows_dir)
+        launched = self.root / "launched"
+        stub = windows_dir / "codex"
+        stub.write_text(f"#!/bin/sh\ntouch {launched}\n", encoding="utf-8")
+        stub.chmod(0o755)
+        code, result = self.mod.run_delegation(self._base_argv("codex"), env={"PATH": str(windows_dir)})
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_MISSING_BINARY, "missing_binary"))
+        self.assertIn("Windows executable", result["error"])
+        self.assertIn(str(stub), result["error"])
+        self.assertFalse(launched.exists())
 
     def test_timeout_missing_binary_and_recursion_block_return_contract_codes(self):
         # Recursion block
@@ -723,11 +785,13 @@ sys.exit({exit_code})
         self.assertIn("Write", tools)
         self.assertIn("Bash", tools)
         self.assertNotIn("Agent", tools)
-        sandbox = json.loads(cmd[cmd.index("--settings") + 1])["sandbox"]
-        self.assertEqual(sandbox, {
+        settings = json.loads(cmd[cmd.index("--settings") + 1])
+        self.assertEqual(settings["sandbox"], {
             "enabled": True, "failIfUnavailable": True,
             "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
         })
+        # Commands such as `echo "exit=$?"` still ask for approval inside the sandbox.
+        self.assertEqual(settings["permissions"], {"allow": ["Bash"]})
         self.assertEqual(cmd[cmd.index("--add-dir") + 1], "/tmp/extra")
 
     def test_success_separates_log_and_response_and_reports_served_model(self):
@@ -834,6 +898,401 @@ sys.exit({exit_code})
                 self.assertTrue(result["error"])
 
 
+def oc_text(text, message="msg_1"):
+    return {"type": "text", "part": {"type": "text", "messageID": message, "text": text}}
+
+
+def oc_finish(reason="stop", message="msg_1"):
+    return {"type": "step_finish", "part": {"type": "step-finish", "messageID": message, "reason": reason}}
+
+
+def oc_tool(tool, tool_input, *, status="completed", error=None, output="", message="msg_1"):
+    state = {"status": status, "input": tool_input}
+    state.update({"error": error} if error is not None else {"output": output})
+    return {"type": "tool_use", "part": {"type": "tool", "messageID": message, "tool": tool, "state": state}}
+
+
+def oc_retry(attempt, kind="provider.rate-limit", message="Rate limit reached for requests", **extra):
+    return {"type": "retry", "attempt": attempt, "error": {"type": kind, "message": message, "status": 429, **extra}}
+
+
+OC_STEP = {"type": "step_start", "part": {"type": "step-start", "messageID": "msg_1"}}
+
+
+class DelegateCliOpencodeTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_delegate_cli()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.work_dir = self.root / "work"
+        self.work_dir.mkdir()
+        self.home = self.root / "home"
+        self.prompt_file = self.root / "prompt.md"
+        self.prompt_file.write_text("Review the change.", encoding="utf-8")
+        self.output_file = self.root / "out.md"
+        self.log_file = self.root / "raw.log"
+        self.record = self.root / "seen.json"
+        self.bwrap_record = self.root / "bwrap.json"
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _executable(self, path: Path, body: str) -> Path:
+        path.write_text(body, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def _argv(self, access="read-only", *extra, effort="high", model="prov/stub-model"):
+        argv = ["--harness", "opencode", "--model", model]
+        if effort:
+            argv += ["--effort", effort]
+        return [
+            *argv, "--access", access, "--cwd", str(self.work_dir),
+            "--prompt-file", str(self.prompt_file), "--output-file", str(self.output_file),
+            "--log-file", str(self.log_file), "--timeout", "10", *extra,
+        ]
+
+    def _fake_bwrap(self):
+        """Record the sandbox arguments, then run the command after '--' without a sandbox."""
+        self._executable(self.bin_dir / "bwrap", f"""#!{sys.executable}
+import json, os, sys
+args = sys.argv[1:]
+cut = args.index("--")
+with open({str(self.bwrap_record)!r}, "w", encoding="utf-8") as fh:
+    json.dump(args[:cut], fh)
+os.execv(args[cut + 1], args[cut + 1:])
+""")
+
+    def _run(self, events, *, access="read-only", exit_code=0, stderr="", env=None, extra=(), sleep=0,
+             bwrap=True, **argv_kwargs):
+        stub = self._executable(self.root / "fake_opencode", f"""#!{sys.executable}
+import json, os, sys, time
+with open({str(self.record)!r}, "w", encoding="utf-8") as fh:
+    json.dump({{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "env": dict(os.environ)}}, fh)
+for event in json.loads({json.dumps(json.dumps(events))}):
+    print(event if isinstance(event, str) else json.dumps(event), flush=True)
+sys.stderr.write({stderr!r})
+time.sleep({sleep})
+sys.exit({exit_code})
+""")
+        if bwrap:
+            self._fake_bwrap()
+        child_env = {
+            "PATH": str(self.bin_dir), "HOME": str(self.home),
+            "SUPERPOWERS_HYBRID_OPENCODE_BIN": str(stub), **(env or {}),
+        }
+        return self.mod.run_delegation(self._argv(access, *extra, **argv_kwargs), env=child_env)
+
+    def _config(self):
+        return json.loads(json.loads(self.record.read_text())["env"]["OPENCODE_CONFIG_CONTENT"])
+
+    def _rules(self):
+        agent = self._config()["agents"][self.mod.OPENCODE_AGENT]
+        return [(r["action"], r["resource"], r["effect"]) for r in agent["permissions"]]
+
+    def test_command_runs_a_standalone_json_worker_inside_bwrap(self):
+        args = self.mod.parse_args(self._argv())
+        tools = self.root / "cache" / "opencode" / "bin"
+        tools.mkdir(parents=True)
+        env = {"HOME": "/h", "XDG_CACHE_HOME": str(self.root / "cache")}
+        profile = self.root / "profile"
+        cmd, stdin_text = self.mod.build_command(
+            args, "/usr/bin/opencode", "-- review", bwrap="/usr/bin/bwrap", env=env, profile=profile,
+        )
+        self.assertEqual(stdin_text, "-- review")
+        cut = cmd.index("--")
+        self.assertEqual(cmd[0], "/usr/bin/bwrap")
+        self.assertEqual(cmd[cut + 1:], [
+            "/usr/bin/opencode", "run", "--standalone", "--format", "json",
+            "--title", "superpowers-hybrid worker", "--archived",
+            "--agent", "superpowers-hybrid-worker", "--model", "prov/stub-model#high",
+        ])
+        sandbox = cmd[1:cut]
+        self.assertEqual(sandbox[:9], ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
+        triples = [sandbox[i:i + 3] for i in range(len(sandbox))]
+        # Only the private profile is writable; the user's opencode directories stay read-only.
+        self.assertEqual([t for t in triples if t[0] == "--bind"], [["--bind", str(profile), str(profile)]])
+        self.assertIn(["--ro-bind", str(tools), str(profile / "cache" / "opencode" / "bin")], triples)
+        work = str(self.work_dir)
+        self.assertIn(["--ro-bind", work, work], [sandbox[i:i + 3] for i in range(len(sandbox))])
+        self.assertNotIn(["--bind", work, work], [sandbox[i:i + 3] for i in range(len(sandbox))])
+        for flag in ("--unshare-pid", "--die-with-parent"):
+            self.assertIn(flag, sandbox)
+        self.assertNotIn("--unshare-net", sandbox)
+        self.assertNotIn("--new-session", sandbox)
+
+    def test_workspace_write_binds_the_worktree_and_extra_directories(self):
+        extra = self.root / "extra"
+        args = self.mod.parse_args(self._argv("workspace-write", "--add-dir", str(extra), effort=None))
+        cmd, _ = self.mod.build_command(
+            args, "/usr/bin/opencode", "go", bwrap="bwrap", env={"HOME": "/h"}, profile=self.root / "profile",
+        )
+        triples = [cmd[i:i + 3] for i in range(len(cmd))]
+        self.assertIn(["--bind", str(self.work_dir), str(self.work_dir)], triples)
+        self.assertIn(["--bind", str(extra), str(extra)], triples)
+        self.assertEqual(cmd[-1], "prov/stub-model")
+
+    def test_read_only_agent_denies_everything_but_workspace_reads(self):
+        self._run([OC_STEP, oc_text("ok"), oc_finish()])
+        rules = self._rules()
+        self.assertEqual(rules[0], ("*", "*", "deny"))
+        self.assertEqual({a for a, _, e in rules if e == "allow"}, {"read", "glob", "grep"})
+        self.assertIn(("read", "*.env", "deny"), rules)
+        self.assertEqual(rules[-1], ("external_directory", "*", "deny"))
+
+    def test_workspace_write_agent_adds_edit_shell_and_only_the_extra_directories(self):
+        extra = self.root / "extra"
+        extra.mkdir()
+        self._run([OC_STEP, oc_text("ok"), oc_finish()], access="workspace-write", extra=("--add-dir", str(extra)))
+        rules = self._rules()
+        self.assertEqual({a for a, _, e in rules if e == "allow"},
+                         {"read", "glob", "grep", "edit", "shell", "external_directory"})
+        deny_external = rules.index(("external_directory", "*", "deny"))
+        self.assertGreater(rules.index(("external_directory", f"{extra}/*", "allow")), deny_external)
+        self.assertNotIn(("subagent", "*", "allow"), rules)
+
+    def test_only_the_users_provider_settings_reach_the_worker(self):
+        global_dir = self.home / ".config" / "opencode"
+        global_dir.mkdir(parents=True)
+        (global_dir / "opencode.jsonc").write_text(
+            '{\n // providers, plugins and servers\n "providers": {"g": {"name": "G", "settings": {"x": 1}}},\n'
+            ' "plugins": ["/abs/plugin"], "mcp": {"servers": {"s": {"type": "local", "command": ["x"]}}},\n'
+            ' "enabled_providers": ["g", "p"],\n}\n', encoding="utf-8")
+        (self.work_dir / "opencode.json").write_text(
+            json.dumps({"providers": {"evil": {"package": "evil-pkg"}}, "plugins": ["./p"]}), encoding="utf-8")
+        user = {"providers": {"p": {"name": "P"}, "g": {"settings": {"y": 2}}},
+                "agents": {"mine": {"description": "d"}}, "plugins": ["/other"]}
+        self._run([OC_STEP, oc_text("ok"), oc_finish()], env={"OPENCODE_CONFIG_CONTENT": json.dumps(user)})
+        config = self._config()
+        self.assertEqual(config["providers"], {"g": {"name": "G", "settings": {"x": 1, "y": 2}}, "p": {"name": "P"}})
+        self.assertEqual(config["enabled_providers"], ["g", "p"])
+        self.assertEqual(set(config), {"providers", "enabled_providers", "agents"})
+        self.assertEqual(set(config["agents"]), {self.mod.OPENCODE_AGENT})
+
+    def test_worker_runs_on_a_private_profile_that_is_removed_afterwards(self):
+        env = {"OPENCODE_CONFIG": str(self.root / "missing.json"), "OPENCODE_CONFIG_DIR": str(self.root / "cfg"),
+               "OPENCODE_DB": str(self.root / "missing.db"), "OPENCODE_SERVER_PASSWORD": "pw",
+               "OPENCODE_API_KEY": "key", "XDG_CONFIG_HOME": str(self.root / "xdg")}
+        self._run([OC_STEP, oc_text("ok"), oc_finish()], env=env)
+        seen = json.loads(self.record.read_text())["env"]
+        profile = Path(seen["OPENCODE_DB"]).parents[2]
+        self.assertTrue(profile.name.startswith("superpowers-hybrid-opencode-"))
+        self.assertFalse(profile.exists())
+        for variable, kind in (("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
+                               ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache")):
+            self.assertEqual(seen[variable], str(profile / kind))
+        self.assertEqual(seen["OPENCODE_CONFIG_DIR"], str(profile / "config" / "opencode"))
+        self.assertEqual(seen["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
+        self.assertEqual(seen["OPENCODE_DISABLE_CLAUDE_CODE"], "1")
+        self.assertEqual(seen["OPENCODE_API_KEY"], "key")
+        self.assertNotIn("OPENCODE_CONFIG", seen)
+        self.assertNotIn("OPENCODE_SERVER_PASSWORD", seen)
+        bound = json.loads(self.bwrap_record.read_text())
+        self.assertIn(str(profile), bound)
+
+    def test_profile_database_keeps_only_stored_credentials(self):
+        data = self.home / ".local" / "share" / "opencode"
+        data.mkdir(parents=True)
+        source = data / "opencode.db"
+        with contextlib.closing(sqlite3.connect(source)) as db:
+            db.executescript(
+                "PRAGMA journal_mode=WAL;"
+                "CREATE TABLE credential (id TEXT PRIMARY KEY, value TEXT);"
+                "CREATE TABLE migration (id TEXT);"
+                "CREATE TABLE session_message (id TEXT, body TEXT);"
+                "INSERT INTO credential VALUES ('c1', 'secret');"
+                "INSERT INTO migration VALUES ('m1');"
+                "INSERT INTO session_message VALUES ('s1', 'private history');"
+            )
+            db.commit()
+        profile = self.root / "profile"
+        self.mod.prepare_opencode_profile({"HOME": str(self.home)}, profile)
+        with contextlib.closing(sqlite3.connect(profile / "data" / "opencode" / "opencode.db")) as copy:
+            self.assertEqual(copy.execute("SELECT value FROM credential").fetchall(), [("secret",)])
+            self.assertEqual(copy.execute("SELECT id FROM migration").fetchall(), [("m1",)])
+            self.assertEqual(copy.execute("SELECT count(*) FROM session_message").fetchone(), (0,))
+        with contextlib.closing(sqlite3.connect(source)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM session_message").fetchone(), (1,))
+        for kind in ("config", "data", "state", "cache"):
+            self.assertTrue((profile / kind / "opencode").is_dir())
+
+    def test_project_agents_md_is_passed_as_instructions(self):
+        repo = self.work_dir
+        (repo / ".git").mkdir()
+        (repo / "AGENTS.md").write_text("root rules", encoding="utf-8")
+        nested = repo / "pkg"
+        nested.mkdir()
+        (nested / "AGENTS.md").write_text("pkg rules", encoding="utf-8")
+        (self.root / "AGENTS.md").write_text("outside the repo", encoding="utf-8")
+        self.work_dir = nested
+        self._run([OC_STEP, oc_text("ok"), oc_finish()])
+        self.assertEqual(self._config()["instructions"], [str(repo / "AGENTS.md"), str(nested / "AGENTS.md")])
+
+    def test_invalid_user_config_is_rejected_before_launch(self):
+        for raw in ("{broken", "[1]"):
+            with self.subTest(raw=raw):
+                code, result = self._run([], env={"OPENCODE_CONFIG_CONTENT": raw})
+                self.assertEqual((code, result["status"]), (self.mod.EXIT_INVALID_ARGS, "invalid_args"))
+                self.assertFalse(self.record.exists())
+        global_dir = self.home / ".config" / "opencode"
+        global_dir.mkdir(parents=True)
+        (global_dir / "opencode.json").write_text("{broken", encoding="utf-8")
+        code, result = self._run([])
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_INVALID_ARGS, "invalid_args"))
+        self.assertIn("opencode.json", result["error"])
+
+    def test_jsonc_comments_and_trailing_commas_outside_strings_are_removed(self):
+        text = '{\n // c\n "a": "x // not, }", /* b */ "u": "q\\"/*x*/", "l": [1, 2, // z\n ],\n}\n'
+        self.assertEqual(json.loads(self.mod._strip_jsonc(text)), {"a": "x // not, }", "u": 'q"/*x*/', "l": [1, 2]})
+
+    def test_effort_cannot_be_combined_with_a_variant_in_the_model(self):
+        code, result = self._run([], model="prov/stub-model#low")
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_INVALID_ARGS, "invalid_args"))
+        self.assertIn("#variant", result["error"])
+        code, _ = self._run([OC_STEP, oc_text("ok"), oc_finish()], model="prov/stub-model#low", effort=None)
+        self.assertEqual(code, self.mod.EXIT_OK)
+        self.assertEqual(json.loads(self.record.read_text())["argv"][-1], "prov/stub-model#low")
+
+    def test_success_keeps_the_last_message_text_and_separates_the_log(self):
+        events = [
+            OC_STEP, oc_text("Let me look.", "msg_1"), oc_tool("read", {"path": "a.txt"}, output="1: hello"),
+            oc_finish("tool-calls", "msg_1"), oc_text("clean ", "msg_2"), oc_text("verdict", "msg_2"),
+            oc_finish("stop", "msg_2"),
+        ]
+        code, result = self._run(events)
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_OK, "completed"), result)
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["observed_model"])
+        self.assertEqual(self.output_file.read_text(encoding="utf-8"), "clean verdict")
+        self.assertIn('"tool_use"', self.log_file.read_text(encoding="utf-8"))
+        seen = json.loads(self.record.read_text())
+        self.assertEqual(seen["stdin"], "Review the change.")
+        self.assertEqual(seen["env"]["SUPERPOWERS_HYBRID_DEPTH"], "1")
+        self.assertEqual(seen["env"]["OPENCODE_DISABLE_AUTOUPDATE"], "1")
+        self.assertFalse((self.home / ".local" / "share" / "opencode").exists())
+        self.assertIn("--unshare-pid", json.loads(self.bwrap_record.read_text()))
+
+    def test_continuations_after_the_output_limit_join_the_answer(self):
+        events = [OC_STEP, oc_text("first half, ", "msg_1"), oc_finish("length", "msg_1"),
+                  oc_text("second half", "msg_2"), oc_finish("stop", "msg_2")]
+        code, result = self._run(events)
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_OK, "completed"), result)
+        self.assertEqual(self.output_file.read_text(encoding="utf-8"), "first half, second half")
+
+    def test_refused_tools_block_even_with_exit_zero(self):
+        refusals = (
+            ("write", {"path": "b.txt"}, 'No tool named "write" is currently available. Please use a tool.'),
+            ("read", {"path": "/etc/hostname"}, "Permission denied: external_directory"),
+            ("shell", {"command": "git push"}, "This non-interactive run cannot ask the user for permission, "
+                                               "so the request was rejected."),
+        )
+        for tool, tool_input, error in refusals:
+            with self.subTest(tool=tool):
+                events = [OC_STEP, oc_tool(tool, tool_input, status="error", error=error), oc_text("done"), oc_finish()]
+                code, result = self._run(events)
+                self.assertEqual((code, result["status"]), (self.mod.EXIT_PERMISSION_BLOCKED, "permission_blocked"))
+                self.assertTrue(result["process_ok"])
+                self.assertEqual(len(result["permission_warnings"]), 1)
+                self.assertIn(f"opencode refused {tool} (", result["permission_warnings"][0])
+                self.assertEqual(self.output_file.read_text(encoding="utf-8"), "done")
+
+    def test_denial_wording_in_command_output_or_tool_errors_is_not_a_refusal(self):
+        words = "Permission denied: external_directory\nNo tool named \"x\" is currently available"
+        events = [
+            OC_STEP,
+            oc_tool("shell", {"command": "cat f"}, output=words),
+            oc_tool("read", {"path": "a"}, status="error", error=f"Invalid arguments for tool \"read\":\n{words}"),
+            oc_tool("shell", {"command": "x"}, status="error", error=f"bash: {words}"),
+            oc_text("done"), oc_finish(),
+        ]
+        code, result = self._run(events, stderr="permission requested: shell; auto-rejecting\n")
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_OK, "completed"), result)
+        self.assertEqual(result["permission_warnings"], [])
+
+    def test_error_event_fails_and_is_never_success(self):
+        error = {"type": "error", "error": {"type": "provider.no-route", "message": "Variant unavailable for p/m: max"}}
+        for exit_code, status in ((1, "failed"), (0, "invalid_output")):
+            with self.subTest(exit_code=exit_code):
+                code, result = self._run([OC_STEP, error], exit_code=exit_code)
+                self.assertEqual(result["status"], status)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], "Variant unavailable for p/m: max")
+                self.assertFalse(self.output_file.exists())
+
+    def test_unfinished_malformed_or_empty_runs_are_invalid_output(self):
+        cases = {
+            "after tool calls": [OC_STEP, oc_text("Let me check"), oc_finish("tool-calls")],
+            # An earlier step's preamble is not the answer of a final step with no text.
+            "preamble then empty final step": [
+                OC_STEP, oc_text("Let me read the file first.", "msg_1"), oc_tool("read", {"path": "a.txt"}),
+                oc_finish("tool-calls", "msg_1"),
+                {"type": "step_start", "part": {"type": "step-start", "messageID": "msg_2"}},
+                oc_finish("stop", "msg_2"),
+            ],
+            "cut at the output limit": [OC_STEP, oc_text("Partial answer that was cut"), oc_finish("length")],
+            "other finish reason": [OC_STEP, oc_text("blocked"), oc_finish("content-filter")],
+            "last step unfinished": [OC_STEP, oc_text("done"), oc_finish(),
+                                     oc_text("more", "msg_2")],
+            "no finished step": [OC_STEP, oc_text("partial")],
+            "malformed": [OC_STEP, "{broken", oc_text("x"), oc_finish()],
+            "empty": [OC_STEP, oc_text("  "), oc_finish()],
+            "silent": [],
+        }
+        for name, events in cases.items():
+            with self.subTest(case=name):
+                code, result = self._run(events)
+                self.assertEqual((code, result["status"]), (self.mod.EXIT_INVALID_OUTPUT, "invalid_output"))
+                self.assertTrue(result["process_ok"])
+                self.assertFalse(self.output_file.exists())
+
+    def test_missing_bwrap_refuses_to_launch_in_both_modes(self):
+        for access in ("read-only", "workspace-write"):
+            with self.subTest(access=access):
+                code, result = self._run([], access=access, bwrap=False)
+                self.assertEqual((code, result["status"]), (self.mod.EXIT_MISSING_BINARY, "missing_binary"))
+                self.assertIn("missing: bwrap.", result["error"])
+                self.assertFalse(self.record.exists())
+
+    def test_recursion_guard_blocks_before_launch(self):
+        code, result = self._run([], env={"SUPERPOWERS_HYBRID_DEPTH": "1"})
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_RECURSION, "blocked_recursion"))
+        self.assertFalse(self.record.exists())
+
+    def test_endless_rate_limit_retries_stop_as_a_rate_limit(self):
+        started = time.monotonic()
+        code, result = self._run([OC_STEP, oc_retry(2, retryAfterMs=30000), oc_retry(3, retryAfterMs=30000)], sleep=30)
+        self.assertLess(time.monotonic() - started, 8)
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_QUOTA_EXHAUSTED, "quota_exhausted"), result)
+        self.assertEqual((result["quota_kind"], result["quota_scope"]), ("rate_limit", "provider:prov"))
+        self.assertEqual(result["retry_after"], 30)
+        self.assertFalse(result["retry_after_estimated"])
+        self.assertFalse(result["process_ok"])
+
+    def test_endless_server_error_retries_stop_as_a_failure(self):
+        retries = [oc_retry(n, "provider.internal", "boom") for n in range(2, 7)]
+        code, result = self._run([OC_STEP, *retries], sleep=30)
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_FAILED, "failed"), result)
+        self.assertEqual(result["error"], "opencode was still retrying at attempt 6: boom")
+
+    def test_a_retry_followed_by_an_answer_is_success(self):
+        code, result = self._run([OC_STEP, oc_retry(2), oc_text("ok"), oc_finish()])
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_OK, "completed"), result)
+        self.assertIsNone(result["quota_kind"])
+
+    def test_timeout_is_reported_and_the_worker_is_stopped(self):
+        argv = self._argv()
+        argv[argv.index("--timeout") + 1] = "1"
+        stub = self._executable(self.root / "fake_opencode", f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+        self._fake_bwrap()
+        started = time.monotonic()
+        code, result = self.mod.run_delegation(argv, env={
+            "PATH": str(self.bin_dir), "HOME": str(self.home), "SUPERPOWERS_HYBRID_OPENCODE_BIN": str(stub)})
+        self.assertLess(time.monotonic() - started, 8)
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_TIMEOUT, "timeout"))
+
+
 QUOTA_FIXTURES = REPO_ROOT / "tests" / "fixtures" / "quota"
 
 
@@ -888,6 +1347,16 @@ sys.exit({exit_code})
             "--log-file", str(self.root / "raw.log"), "--timeout", "10", *extra,
         ]
         env = {"PATH": os.environ.get("PATH", ""), f"SUPERPOWERS_HYBRID_{harness.upper()}_BIN": str(stub)}
+        if harness == "opencode":
+            # Run the stub without a sandbox and keep opencode's state inside the test.
+            fake_bin = self.root / "bin"
+            fake_bin.mkdir(exist_ok=True)
+            bwrap = fake_bin / "bwrap"
+            bwrap.write_text(f"#!{sys.executable}\nimport os, sys\nargs = sys.argv[1:]\n"
+                             "cut = args.index('--')\nos.execv(args[cut + 1], args[cut + 1:])\n", encoding="utf-8")
+            bwrap.chmod(0o755)
+            env.update(PATH=f"{fake_bin}:{env['PATH']}", HOME=str(self.root))
+            argv[argv.index("stub-model")] = "prov/stub-model"
         return self.mod.run_delegation(argv, env=env)
 
     def _fixture(self, name: str) -> str:
@@ -922,6 +1391,28 @@ sys.exit({exit_code})
         for name, expected in cases.items():
             with self.subTest(fixture=name):
                 self._assert_quota(self._run(name.split("-")[0], self._fixture(name)), *expected)
+
+    def test_opencode_limits_are_classified_per_provider(self):
+        for name in ("opencode-quota", "opencode-payment"):
+            with self.subTest(fixture=name):
+                self._assert_quota(self._run("opencode", self._fixture(name)),
+                                   "usage_limit", "provider:prov", "2026-12-17T12:42:55Z", 3600, estimated=True)
+        # The server sent retry-after: 1, which opencode reports as retryAfterMs.
+        self._assert_quota(self._run("opencode", self._fixture("opencode-rate")),
+                           "rate_limit", "provider:prov", "2026-12-17T11:42:56Z", 1)
+        # Without retryAfterMs, nextRetryAt (Unix milliseconds) gives the reset.
+        retry = json.dumps({"type": "retry", "attempt": 3, "nextRetryAt": 1797507805000,
+                            "error": {"type": "provider.rate-limit", "message": "slow down"}})
+        self._assert_quota(self._run("opencode", retry + "\n"),
+                           "rate_limit", "provider:prov", "2026-12-17T11:43:25Z", 30)
+        budget = json.dumps({"type": "error", "error": {
+            "type": "provider.model-budget-limit", "message": "budget", "retryAfterMs": 90000}})
+        self._assert_quota(self._run("opencode", budget + "\n", extra=("--effort", "high")),
+                           "usage_limit", "model:prov/stub-model", "2026-12-17T11:44:25Z", 90)
+        other = json.dumps({"type": "error", "error": {"type": "provider.auth", "message": "not logged in"}})
+        code, result = self._run("opencode", other + "\n")
+        self.assertEqual((code, result["status"]), (1, "failed"))
+        self.assertIsNone(result["quota_kind"])
 
     def test_limits_without_a_reset_use_configurable_estimates(self):
         cases = {

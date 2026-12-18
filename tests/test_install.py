@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import re
 import stat
 import tempfile
 import unittest
@@ -123,6 +124,95 @@ print("ok")
         self.assertFalse((self.fake_home / ".local/bin/delegate-cli").is_symlink())
         self.assertFalse((self.fake_home / ".agents/skills/superpowers-hybrid").is_symlink())
 
+    def test_opencode_skill_symlink_is_installed_reported_and_removed(self):
+        mod = load_installer()
+        kwargs = {"home": self.fake_home, "agy_bin": str(self.fake_agy)}
+        link = self.fake_home / ".config" / "opencode" / "skills" / "superpowers-hybrid"
+        source = (REPO_ROOT / "skills" / "superpowers-hybrid").resolve()
+
+        self.assertEqual(mod.check_status(**kwargs)["opencode_skill"]["status"], "not_installed")
+        preview = mod.install_all(**kwargs, dry_run=True)
+        self.assertEqual(preview["opencode_skill"], {"path": str(link), "status": "linked"})
+        self.assertFalse(link.is_symlink())
+
+        self.assertEqual(mod.install_all(**kwargs)["opencode_skill"]["status"], "linked")
+        self.assertEqual(link.resolve(), source)
+        self.assertEqual(mod.install_all(**kwargs)["opencode_skill"]["status"], "unchanged")
+        self.assertEqual(mod.check_status(**kwargs)["opencode_skill"]["status"], "installed")
+
+        self.assertEqual(mod.uninstall_all(**kwargs)["opencode_skill"]["status"], "removed")
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(source.is_dir())
+
+    def test_opencode_reader_agent_is_linked_and_removed(self):
+        mod = load_installer()
+        kwargs = {"home": self.fake_home, "agy_bin": str(self.fake_agy)}
+        link = self.fake_home / ".config" / "opencode" / "agents" / "hybrid-reader.md"
+        source = (REPO_ROOT / "opencode" / "agents" / "hybrid-reader.md").resolve()
+        self.assertEqual(mod.install_all(**kwargs)["opencode_reader_agent"], {"path": str(link), "status": "linked"})
+        self.assertEqual(link.resolve(), source)
+        self.assertEqual(mod.check_status(**kwargs)["opencode_reader_agent"]["status"], "installed")
+        self.assertEqual(mod.uninstall_all(**kwargs)["opencode_reader_agent"]["status"], "removed")
+        self.assertFalse(link.is_symlink())
+        self.assertTrue(source.is_file())
+
+    def test_opencode_links_and_config_follow_xdg_config_home(self):
+        mod = load_installer()
+        xdg = Path(self.tmp.name) / "xdg-config"
+        skill = xdg / "opencode" / "skills" / "superpowers-hybrid"
+        reader = xdg / "opencode" / "agents" / "hybrid-reader.md"
+        config = xdg / "superpowers-hybrid" / "config.json"
+        # The default run, as from the command line: HOME and XDG_CONFIG_HOME from the environment.
+        with patch.dict(os.environ, {"HOME": str(self.fake_home), "XDG_CONFIG_HOME": str(xdg)}):
+            self.assertEqual(mod.check_status()["opencode_skill"]["status"], "not_installed")
+            res = mod.install_all(skip_agy_plugin=True, init_config=True)
+            self.assertEqual(res["opencode_skill"], {"path": str(skill), "status": "linked"})
+            self.assertEqual(res["opencode_reader_agent"], {"path": str(reader), "status": "linked"})
+            self.assertTrue(skill.is_symlink() and reader.is_symlink() and config.is_file())
+            self.assertFalse((self.fake_home / ".config").exists())
+            status = mod.check_status()
+            self.assertEqual((status["opencode_skill"]["status"], status["opencode_reader_agent"]["status"]),
+                             ("installed", "installed"))
+            res = mod.uninstall_all(skip_agy_plugin=True)
+            self.assertEqual((res["opencode_skill"]["status"], res["opencode_reader_agent"]["status"]),
+                             ("removed", "removed"))
+            self.assertFalse(skill.is_symlink() or reader.is_symlink())
+
+    def test_relative_or_inherited_xdg_config_home_is_not_used(self):
+        mod = load_installer()
+        default = self.fake_home / ".config" / "opencode" / "skills" / "superpowers-hybrid"
+        relative = mod.install_all(home=self.fake_home, skip_agy_plugin=True, env={"XDG_CONFIG_HOME": "rel/cfg"})
+        self.assertEqual(relative["opencode_skill"]["path"], str(default))
+        mod.uninstall_all(home=self.fake_home, skip_agy_plugin=True)
+        # An explicit --home never writes into the caller's own XDG config directory.
+        caller = Path(self.tmp.name) / "caller-config"
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(caller)}):
+            res = mod.install_all(home=self.fake_home, skip_agy_plugin=True)
+        self.assertEqual(res["opencode_skill"]["path"], str(default))
+        self.assertFalse(caller.exists())
+
+    def test_opencode_reader_agent_denies_everything_but_workspace_reads(self):
+        text = (REPO_ROOT / "opencode" / "agents" / "hybrid-reader.md").read_text(encoding="utf-8")
+        frontmatter = text.split("---", 2)[1]
+        rules = re.findall(r'- action: "?([^"\n]+)"?\n\s+resource: "([^"]+)"\n\s+effect: (\w+)', frontmatter)
+        self.assertIn("mode: subagent", frontmatter)
+        # The last matching rule wins, so the deny-all must come first.
+        self.assertEqual(rules[0], ("*", "*", "deny"))
+        allowed = {action for action, _, effect in rules if effect == "allow"}
+        self.assertEqual(allowed, {"read", "glob", "grep"})
+        self.assertIn(("external_directory", "*", "deny"), rules)
+
+    def test_opencode_skill_collision_blocks_every_link_without_force(self):
+        mod = load_installer()
+        existing = self.fake_home / ".config" / "opencode" / "skills" / "superpowers-hybrid"
+        existing.mkdir(parents=True)
+        (existing / "SKILL.md").write_text("user skill", encoding="utf-8")
+
+        with self.assertRaises(FileExistsError):
+            mod.install_all(home=self.fake_home, skip_agy_plugin=True)
+        self.assertEqual((existing / "SKILL.md").read_text(encoding="utf-8"), "user skill")
+        self.assertFalse((self.fake_home / ".claude/skills/superpowers-hybrid").is_symlink())
+
     def test_delegate_chain_is_linked_next_to_delegate_cli(self):
         mod = load_installer()
         kwargs = {"home": self.fake_home, "agy_bin": str(self.fake_agy)}
@@ -141,6 +231,7 @@ print("ok")
             self.fake_home / ".local/bin/delegate-cli": REPO_ROOT / "bin/delegate-cli",
             self.fake_home / ".agents/skills/superpowers-hybrid": REPO_ROOT / "skills/superpowers-hybrid",
             self.fake_home / ".claude/skills/superpowers-hybrid": REPO_ROOT / "skills/superpowers-hybrid",
+            self.fake_home / ".config/opencode/skills/superpowers-hybrid": REPO_ROOT / "skills/superpowers-hybrid",
         }
         for link in links:
             link.parent.mkdir(parents=True)

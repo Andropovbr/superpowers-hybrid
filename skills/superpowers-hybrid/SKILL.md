@@ -2,7 +2,7 @@
 name: superpowers-hybrid
 description: >-
   Explicit opt-in multi-harness delegation layer complementing Superpowers across
-  Codex, Antigravity, and Claude Code with human approval gates. Use ONLY when
+  Codex, Antigravity, Claude Code, and opencode with human approval gates. Use ONLY when
   the user explicitly invokes superpowers-hybrid or requests hybrid delegation
   between these harnesses. Do not trigger automatically for ordinary tasks or
   standard Superpowers sessions.
@@ -15,8 +15,9 @@ Minimal complementary layer over an untouched Superpowers installation. Superpow
 continues to own brainstorming, planning, git worktrees, TDD, briefs, review
 packages, verification, and the canonical progress ledger. This skill adds only:
 
-1. Routing between **Codex**, **Antigravity (`agy`)**, and **Claude Code**. Any of
-   them can be the controller, and `delegate-cli` can launch any of them as a worker.
+1. Routing between **Codex**, **Antigravity (`agy`)**, **Claude Code**, and
+   **opencode**. Any of them can be the controller, and `delegate-cli` can launch any
+   of them as a worker.
 2. Explicit human gates before implementation, after review, and on errors.
 3. Clean cross-harness execution via the shared `delegate-cli` adapter, and quota
    fallback along a human-approved chain via `delegate-chain`.
@@ -60,7 +61,8 @@ this skill is active you **MUST override**:
   `delegate-chain`, along the chain and `on_quota` mode that the human approved.
   Every result that `delegate-chain` returns with `ok: false` still stops at Gate 3.
 - Never allow delegated workers to spawn subagents or call `delegate-cli`, `delegate-chain`,
-  `codex`, `agy`, or `claude` unless the user explicitly authorizes nested delegation.
+  `codex`, `agy`, `claude`, or `opencode` unless the user explicitly authorizes nested
+  delegation.
 
 ## 3. Routing, Review Frequency, and Human Gates
 
@@ -101,6 +103,11 @@ the `on_quota` mode. Include any limits of the permission controls.
     "Claude Code native subagents" in
     [routing-and-gates.md](references/routing-and-gates.md) for full model IDs,
     overrides, and restricting access with `tools`.
+  - In **opencode**: use the `subagent` tool with an agent whose permissions match
+    the access, and an explicit `model` (`provider/model`, plus `#variant` when the
+    approved route sets one). Follow "opencode native subagents" in
+    [routing-and-gates.md](references/routing-and-gates.md). Native subagents have
+    no OS sandbox, so `workspace-write` goes through `delegate-cli`.
   - If native permissions cannot be verified or are insufficient, propose
     `delegate-cli` for the same harness as part of the approved routing.
 - **Other harness (cross-harness) or approved same-harness CLI route:**
@@ -119,7 +126,7 @@ the `on_quota` mode. Include any limits of the permission controls.
   require human approval before dispatch.
 - **Mandatory prompt clause for every worker (native or external):**
   Include an explicit instruction prohibiting subagent spawning and prohibiting
-  invoking `delegate-cli`, `delegate-chain`, `codex`, `agy`, or `claude`. Note that `SUPERPOWERS_HYBRID_DEPTH`
+  invoking `delegate-cli`, `delegate-chain`, `codex`, `agy`, `claude`, or `opencode`. Note that `SUPERPOWERS_HYBRID_DEPTH`
   in `delegate-cli` is an accidental-delegation guard, not a security boundary.
 
 ## 5. Ledger Compatibility and Resumption
