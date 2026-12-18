@@ -18,13 +18,15 @@ resulting Superpowers commit ranges and artifacts.
 - **`skills/superpowers-hybrid/`** — Single canonical skill source shared by
   Codex (symlink in `~/.agents/skills/superpowers-hybrid`), Claude Code (symlink in
   `~/.claude/skills/superpowers-hybrid`), opencode (symlink in
-  `~/.config/opencode/skills/superpowers-hybrid`), and Antigravity (native plugin via
+  `${XDG_CONFIG_HOME:-~/.config}/opencode/skills/superpowers-hybrid`), and Antigravity (native plugin via
   root `plugin.json`). Handles dynamic model discovery,
   session review frequency (`per-task`, `per-group`, `final-only`), human gates,
   and ledger-compatible resumption (`hybrid-session.md` alongside untouched
   `progress.md`).
 - **`opencode/agents/hybrid-reader.md`** — Read-only agent for opencode native
-  subagents, linked into `~/.config/opencode/agents/`.
+  subagents, linked into `${XDG_CONFIG_HOME:-~/.config}/opencode/agents/`. The installer
+  follows `XDG_CONFIG_HOME` (when absolute) for these links and for `--init-config`,
+  except with an explicit `--home`.
 - **`bin/delegate-cli`** — Stateless Python 3.10+ stdlib CLI invocation adapter
   linked once into `~/.local/bin/delegate-cli`. Performs **no** routing,
   **no** Git commands, **no** ledger access, **no** scheduling, and **no**
@@ -44,7 +46,7 @@ Run once from this repository (never required per project):
 
 ```bash
 python3 scripts/install.py install
-# Optional: seed ~/.config/superpowers-hybrid/config.json without model names
+# Optional: seed ${XDG_CONFIG_HOME:-~/.config}/superpowers-hybrid/config.json without model names
 python3 scripts/install.py install --init-config
 ```
 
@@ -66,7 +68,7 @@ python3 scripts/install.py uninstall
   model then loads it with its `skill` tool.
 - **Precedence:** Session prompt (`superpowers-hybrid on|off`, routing, review
   frequency) > optional `<repo>/.superpowers-hybrid.json` > optional
-  `~/.config/superpowers-hybrid/config.json` > skill defaults.
+  `${XDG_CONFIG_HOME:-~/.config}/superpowers-hybrid/config.json` > skill defaults.
 
 ## Quota Fallback
 
@@ -145,8 +147,10 @@ command exit nonzero. For Claude Code, the evidence is the read-only toolset tha
 CLI declares, because the write tools are removed. Its write probe also checks a
 sandboxed shell write and needs `bubblewrap` and `socat`. opencode does not declare its
 toolset, so its read-only evidence is a refusal in the log or, failing that, the merged
-worker rules that `opencode debug agents` reports. Its write probe also asks the shell
-to write outside the repository, under `/var/tmp`, which `bwrap` must block. Validate Antigravity's rule precedence with
+worker rules that `opencode debug agents` reports, run in the worker's own sandbox and
+profile. The write probes of both also ask the shell to write outside the repository,
+under `/var/tmp`; they pass only when the command's own output shows the sandbox
+refusing it (`Read-only file system`), not merely when the file is absent. Validate Antigravity's rule precedence with
 `toolPermission: "always-proceed"` in an isolated CLI profile with credentials
 available.
 
@@ -190,8 +194,11 @@ operation that still lacks evidence remains inconclusive.
 - The smoke test exercises file writes in a disposable repository. Hybrid
   implementers leave Git metadata writes to the controller.
 - opencode has no sandbox of its own. `delegate-cli` runs it inside `bwrap` in both
-  access modes, so `bwrap` is required. The worker keeps network access and can write
-  opencode's own data directories. Its quota detection relies on opencode's error
+  access modes, so `bwrap` is required, on a private temporary profile: no plugins,
+  MCP servers or agents from the project or the user's config are loaded, only the
+  user's provider settings and stored credentials are carried over, and opencode's
+  own directories stay read-only. Tokens refreshed during a run are not written back.
+  The worker keeps network access. Its quota detection relies on opencode's error
   types and was verified only against an OpenAI-compatible provider.
 - Timeout cleanup covers the original subprocess group. Descendants that move
   into another group or session can survive, except under opencode, whose PID

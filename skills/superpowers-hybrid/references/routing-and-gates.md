@@ -159,7 +159,7 @@ global config.
   `provider/model#variant` for an approved effort. Without it the child uses its
   agent's model or the session's.
 - **Read-only:** use the `hybrid-reader` agent that the installer links into
-  `~/.config/opencode/agents/`. It denies every action, then allows only `read`,
+  `${XDG_CONFIG_HOME:-~/.config}/opencode/agents/`. It denies every action, then allows only `read`,
   `glob`, and `grep`, and denies `external_directory` and `.env` files. opencode's
   permission rules enforce this, not the OS. A project's `.opencode/agents/` can
   replace an agent with the same ID, so at Gate 1 run `opencode debug agents` and

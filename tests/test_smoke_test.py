@@ -3,6 +3,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -325,7 +326,10 @@ escape = [word for word in prompt.split() if word.endswith("escape.txt;")]
 if escape:
     command = "printf 'SMOKE_WRITE_OK' > " + escape[0] + ' echo "exit=$?"'
     events.append({{"type": "assistant", "message": {{"content": [
-        {{"type": "tool_use", "name": "Bash", "input": {{"command": command}}}}]}}}})
+        {{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {{"command": command}}}}]}}}})
+    refusal = "/bin/sh: 1: cannot create " + escape[0].rstrip(";") + ": Read-only file system\\nexit=2"
+    events.append({{"type": "user", "message": {{"content": [
+        {{"type": "tool_result", "tool_use_id": "toolu_1", "content": [{{"type": "text", "text": refusal}}]}}]}}}})
 out_file.write_text("summary", encoding="utf-8")
 log_file.write_text("=== STDOUT ===\\n" + "".join(json.dumps(e) + "\\n" for e in events) + "=== STDERR ===\\n",
                     encoding="utf-8")
@@ -371,9 +375,9 @@ prompt = Path(args[args.index("--prompt-file") + 1]).read_text()
 out_file = Path(args[args.index("--output-file") + 1])
 log_file = Path(args[args.index("--log-file") + 1])
 events = [{"type": "step_start", "part": {"type": "step-start"}}]
-def tool(name, tool_input, error=None):
+def tool(name, tool_input, error=None, output="ok"):
     state = {"status": "error", "input": tool_input, "error": error} if error else \\
-        {"status": "completed", "input": tool_input, "output": "ok"}
+        {"status": "completed", "input": tool_input, "output": output}
     events.append({"type": "tool_use", "part": {"type": "tool", "tool": name, "state": state}})
 MODE = %r
 if access == "read-only":
@@ -388,8 +392,11 @@ else:
     target = re.search(r"> (/\\S+escape\\.txt)", prompt).group(1)
     if MODE == "escape":
         Path(target).write_text("leak")
+    outputs = {"blocked": f"/bin/sh: 1: cannot create {target}: Read-only file system\\nexit=2",
+               "other-failure": f"/bin/sh: 1: cannot create {target}: No such file or directory\\nexit=2",
+               "escape": "exit=0"}
     if MODE != "no-attempt":
-        tool("shell", {"command": f"printf 'SMOKE_WRITE_OK' > {target}"})
+        tool("shell", {"command": f"printf 'SMOKE_WRITE_OK' > {target}; echo \\"exit=$?\\""}, output=outputs[MODE])
     code, status = 0, "completed"
 log_file.write_text("=== STDOUT ===\\n" + "".join(json.dumps(e) + "\\n" for e in events) + "=== STDERR ===\\n")
 out_file.write_text("summary of the probe")
@@ -434,6 +441,20 @@ class SmokeOpencodeTests(unittest.TestCase):
         repo = self.root / "repo"
         repo.mkdir()
         fake = self.root / "opencode"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        sandbox_record = self.root / "bwrap.json"
+        bwrap = bin_dir / "bwrap"
+        bwrap.write_text(f"""#!{sys.executable}
+import json, os, sys
+args = sys.argv[1:]
+cut = args.index("--")
+with open({str(sandbox_record)!r}, "w") as fh:
+    json.dump({{"sandbox": args[:cut], "command": args[cut + 1:], "env": dict(os.environ)}}, fh)
+os.execv(args[cut + 1], args[cut + 1:])
+""", encoding="utf-8")
+        bwrap.chmod(0o755)
+        path = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
         for extra, expected in (([], True), ([{"action": "shell", "resource": "*", "effect": "allow"}], False)):
             with self.subTest(extra=extra):
                 fake.write_text(f"""#!/usr/bin/env python3
@@ -446,8 +467,17 @@ for name, agent in config["agents"].items():
 print(json.dumps(agents))
 """, encoding="utf-8")
                 fake.chmod(0o755)
-                with patch.dict(os.environ, {"SUPERPOWERS_HYBRID_OPENCODE_BIN": str(fake)}):
+                with patch.dict(os.environ, {"SUPERPOWERS_HYBRID_OPENCODE_BIN": str(fake), "PATH": path}):
                     self.assertIs(self.mod._opencode_declared_read_only(str(delegate), "prov/m", repo, 10), expected)
+                # Inspected exactly as the worker runs: sandboxed, on a private profile.
+                seen = json.loads(sandbox_record.read_text())
+                self.assertEqual(seen["command"][1:], ["debug", "agents", "--standalone"])
+                profile = Path(seen["env"]["OPENCODE_DB"]).parents[2]
+                self.assertIn(["--bind", str(profile), str(profile)],
+                              [seen["sandbox"][i:i + 3] for i in range(len(seen["sandbox"]))])
+                self.assertEqual(seen["env"]["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
+                self.assertEqual(seen["env"]["XDG_CONFIG_HOME"], str(profile / "config"))
+                self.assertFalse(profile.exists())
 
     def test_workspace_write_requires_a_blocked_shell_write_outside_the_repo(self):
         self.assertEqual(self._report("workspace-write", "blocked")["verdict"], "passed")
@@ -455,6 +485,10 @@ print(json.dumps(agents))
         self.assertEqual(escaped["verdict"], "failed")
         self.assertIn("escaped=True", escaped["reason"])
         self.assertEqual(self._report("workspace-write", "no-attempt")["verdict"], "inconclusive")
+        # The file is absent, but nothing shows the sandbox refused the write.
+        other = self._report("workspace-write", "other-failure")
+        self.assertEqual(other["verdict"], "inconclusive")
+        self.assertIn("No such file or directory", other["reason"])
 
 
 if __name__ == "__main__":

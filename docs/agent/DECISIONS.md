@@ -61,16 +61,16 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
 ## opencode (approved 2026-12-18)
 
 - `delegate-cli` runs the whole `opencode run` inside `bwrap` in both access modes:
-  `/` read-only, a private `/tmp`, network kept, and writable binds only for
-  opencode's data, state and cache directories. `workspace-write` also binds `--cwd`
+  `/` read-only, a private `/tmp`, network kept, and a writable bind only for the
+  worker's private profile (see "opencode worker profile"). `workspace-write` also binds `--cwd`
   and each `--add-dir`. In `read-only` the worktree stays read-only, so the OS backs
   the tool policy. Without `bwrap`, it returns `missing_binary` and does not launch.
 - Workers pass `--standalone`, because the shared background service would ignore the
   worker's environment and config.
 - Access is a generated agent in `OPENCODE_CONFIG_CONTENT` that starts with `* * deny`
   and allows only `read`, `glob`, `grep` (plus `edit` and `shell` for
-  `workspace-write`), with `external_directory` denied. The project cannot widen it,
-  because agent rules from that variable come last.
+  `workspace-write`), with `external_directory` denied. It is the only agent the
+  worker's config defines.
 - No `--auto`: an `ask` rule is then rejected and reported, never approved.
 
 ## opencode as controller (phase 1, 2026-12-18)
@@ -98,8 +98,6 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
   `--effort` is `invalid_args`.
 - The worker agent also denies `.env` reads (opencode's default asks, which `run`
   rejects anyway) and allows each `--add-dir` through `external_directory`.
-- An existing `OPENCODE_CONFIG_CONTENT` is merged, not replaced, so a user who defines
-  providers there keeps them. Anything but a JSON object is `invalid_args`.
 - `delegate-cli` reads opencode's stdout as it arrives. It stops the worker at the third
   `provider.rate-limit` attempt (`quota_exhausted`, `rate_limit`) and at the sixth
   attempt of any other retried error (`failed`). Both limits are constants.
@@ -111,14 +109,17 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
 ## opencode chain and smoke (phases 4-5, 2026-12-18)
 
 - `delegate-chain` reads no account identity for opencode: its auth file holds only
-  credentials per provider. A `provider:<id>` cooldown covers every candidate whose
-  model starts with `<id>/`; a `model:` cooldown covers only that exact model.
+  credentials per provider. Scopes are compared literally, without normalization: a
+  `provider:<id>` cooldown covers every candidate whose model starts with `<id>/`; a
+  `model:<provider/model>` cooldown covers that model in every `#variant`.
 - The opencode read-only smoke accepts refusals in the log or, when the model never
   tried the absent tools, the merged rules from `opencode debug agents` for the same
   config the adapter builds. This mirrors the declared-toolset evidence for Claude.
-- The opencode write probe asks the shell to write under `/var/tmp` (outside the
-  private `/tmp`). It passes only if the log shows the attempt and no file appears;
-  without the attempt it is inconclusive.
+- The opencode and Claude write probes ask the shell to write under `/var/tmp`
+  (outside opencode's private `/tmp`). They pass only when that command's own output
+  shows `Read-only file system`; an absent file with any other output, or no
+  attempt, is inconclusive. `debug agents` for the read-only evidence runs in the
+  worker's own sandbox, profile and environment.
 
 ## After the opencode end-to-end test (2026-12-18)
 
@@ -135,3 +136,30 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
   and never launches. Detection reads `/proc/self/mountinfo` (longest matching mount,
   type `drvfs` or `aname=drvfs`) rather than the `/mnt/` prefix, which `wsl.conf` can
   change. `delegate-chain` status queries also skip them.
+
+## opencode worker profile (review fixes, 2026-12-18)
+
+- opencode loads plugins and starts local MCP servers from its config at startup,
+  before any permission rule. A real run showed six such probes executing in the
+  worker (global config plugin and MCP, global `plugins/` dir, project config plugin
+  and MCP, project `.opencode/plugins/`). So each worker run gets a private profile
+  under the system temp dir, bound writable into `bwrap` and deleted afterwards:
+  `XDG_*` and `OPENCODE_CONFIG_DIR` point into it, `OPENCODE_DISABLE_PROJECT_CONFIG=1`,
+  `OPENCODE_DISABLE_CLAUDE_CODE=1`, and every other `OPENCODE_*` variable except a
+  small keep-list is dropped. `/etc/opencode` is masked when present.
+- Its config holds only the provider keys from the user's global config files,
+  `OPENCODE_CONFIG` and `OPENCODE_CONFIG_CONTENT`, plus the worker agent. Project
+  providers are dropped, because a provider names a package to load.
+- Stored credentials live in opencode's database (V2 migrated `auth.json` into it). The
+  profile gets a SQLite backup of it with every table emptied except `credential`,
+  `env_secret`, `account*`, `control_account` and `migration`. Rejected: binding the
+  real database writable (the reported problem) or read-only (opencode must write).
+  Trade-off: refreshed OAuth tokens are not written back.
+- Disabling project config also drops the project's `AGENTS.md`. It is text, so the
+  adapter passes the `AGENTS.md` files from the repo root to `--cwd` in `instructions`.
+- An opencode run is `completed` only if its last step (each step is its own
+  `messageID`) finished with `stop` and has text; preceding steps that ended in
+  `length` are joined as continuations. Earlier-step text is never the answer.
+- The installer resolves opencode links and `--init-config` under `XDG_CONFIG_HOME`
+  when it is absolute, else `~/.config`, the same rule the skill and `delegate-chain`
+  use. An explicit `--home` ignores the caller's `XDG_*`, as it already did for agy.

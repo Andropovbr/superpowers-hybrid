@@ -10,8 +10,10 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -58,12 +60,31 @@ CLAUDE_BLOCKED_TOOL_RESULT = re.compile(
 OPENCODE_AGENT = "superpowers-hybrid-worker"
 OPENCODE_TITLE = "superpowers-hybrid worker"
 OPENCODE_SANDBOX_BINARIES = ("bwrap",)
-# XDG variable, default under HOME, and the opencode directory the worker must write.
-OPENCODE_STATE_DIRS = (
-    ("XDG_DATA_HOME", (".local", "share")),
-    ("XDG_STATE_HOME", (".local", "state")),
-    ("XDG_CACHE_HOME", (".cache",)),
-)
+# XDG variable and its default under HOME, for each directory opencode uses.
+OPENCODE_XDG_DIRS = {
+    "config": ("XDG_CONFIG_HOME", (".config",)),
+    "data": ("XDG_DATA_HOME", (".local", "share")),
+    "state": ("XDG_STATE_HOME", (".local", "state")),
+    "cache": ("XDG_CACHE_HOME", (".cache",)),
+}
+# The worker runs on a private, temporary profile. opencode loads executable code
+# from its config (plugins, local MCP servers) at startup, before any permission
+# rule applies, so neither the user's global config nor the project's is loaded.
+# From the user's own configuration only these provider keys are carried over.
+OPENCODE_PROVIDER_KEYS = ("providers", "provider", "enabled_providers", "disabled_providers")
+OPENCODE_GLOBAL_CONFIG_FILES = ("config.json", "opencode.json", "opencode.jsonc")
+# Tables copied from the user's database: stored provider credentials and the
+# migration record that keeps opencode from rebuilding the schema.
+OPENCODE_CREDENTIAL_TABLES = frozenset({
+    "credential", "env_secret", "account", "account_state", "control_account", "migration",
+})
+# opencode variables passed to the worker. The others could point it at another
+# config, database, home or server.
+OPENCODE_KEPT_ENV = frozenset({
+    "OPENCODE_API_KEY", "OPENCODE_MODELS_URL", "OPENCODE_MODELS_PATH", "OPENCODE_DISABLE_MODELS_FETCH",
+    "OPENCODE_DISABLE_FREE_MODELS", "OPENCODE_RIPGREP_PATH", "OPENCODE_LOG_LEVEL",
+})
+OPENCODE_SYSTEM_CONFIG = "/etc/opencode"
 # Tool errors written by opencode itself when it refuses a call. Anchored, because
 # a failed tool can also return arbitrary command output.
 OPENCODE_BLOCKED_TOOL_ERROR = re.compile(
@@ -267,34 +288,186 @@ def build_opencode_agent(access: str, add_dirs: list[str]) -> dict:
     }
 
 
-def opencode_config_content(args: argparse.Namespace, env: Mapping[str, str]) -> str:
-    """Add the worker agent to any config the user already passes in the variable."""
+def _strip_jsonc(text: str) -> str:
+    """Remove comments and trailing commas outside strings, as opencode accepts them."""
+
+    def scan(source: str, other) -> str:
+        out: list[str] = []
+        i = 0
+        while i < len(source):
+            if source[i] == '"':
+                end = i + 1
+                while end < len(source) and source[end] != '"':
+                    end += 2 if source[end] == "\\" else 1
+                out.append(source[i:end + 1])
+                i = end + 1
+            else:
+                i = other(source, i, out)
+        return "".join(out)
+
+    def comments(source: str, i: int, out: list[str]) -> int:
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            return len(source) if end < 0 else end
+        if source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            return len(source) if end < 0 else end + 2
+        out.append(source[i])
+        return i + 1
+
+    def trailing_commas(source: str, i: int, out: list[str]) -> int:
+        rest = source[i + 1:].lstrip()
+        if not (source[i] == "," and rest[:1] in ("}", "]")):
+            out.append(source[i])
+        return i + 1
+
+    return scan(scan(text, comments), trailing_commas)
+
+
+def _read_config(path: Path) -> dict:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    try:
+        config = json.loads(_strip_jsonc(text))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Cannot read opencode config {path}: {exc}") from exc
+    if not isinstance(config, dict):
+        raise ValueError(f"opencode config {path} is not a JSON object.")
+    return config
+
+
+def _merge(base: dict, extra: dict) -> dict:
+    merged = dict(base)
+    for key, value in extra.items():
+        merged[key] = _merge(merged[key], value) if isinstance(value, dict) and isinstance(merged.get(key), dict) else value
+    return merged
+
+
+def opencode_user_dir(kind: str, env: Mapping[str, str]) -> Path:
+    """The user's own opencode directory of this kind (config, data, state or cache)."""
+    if kind == "config" and env.get("OPENCODE_CONFIG_DIR"):
+        return Path(env["OPENCODE_CONFIG_DIR"])
+    variable, default = OPENCODE_XDG_DIRS[kind]
+    base = Path(env[variable]) if env.get(variable) else Path(env.get("HOME") or Path.home()).joinpath(*default)
+    return base / "opencode"
+
+
+def opencode_provider_config(env: Mapping[str, str]) -> dict:
+    """Provider settings from the user's global config, its file and its variable.
+
+    Project config is never read: a provider entry names a package to load.
+    """
+    sources = [_read_config(opencode_user_dir("config", env) / name) for name in OPENCODE_GLOBAL_CONFIG_FILES]
+    if env.get("OPENCODE_CONFIG"):
+        sources.append(_read_config(Path(env["OPENCODE_CONFIG"])))
     raw = env.get("OPENCODE_CONFIG_CONTENT", "").strip()
-    config = json.loads(raw) if raw else {}
-    if not isinstance(config, dict) or not isinstance(config.get("agents", {}), dict):
-        raise ValueError("OPENCODE_CONFIG_CONTENT must be a JSON object with an object 'agents'.")
-    config["agents"] = {**config.get("agents", {}), OPENCODE_AGENT: build_opencode_agent(args.access, args.add_dir)}
+    if raw:
+        content = json.loads(raw)
+        if not isinstance(content, dict):
+            raise ValueError("OPENCODE_CONFIG_CONTENT must be a JSON object.")
+        sources.append(content)
+    config: dict = {}
+    for source in sources:
+        config = _merge(config, {key: source[key] for key in OPENCODE_PROVIDER_KEYS if key in source})
+    return config
+
+
+def project_instructions(cwd: str) -> list[str]:
+    """AGENTS.md files from the repository root down to the working directory.
+
+    Project config is off for the worker, which also stops opencode from reading
+    these. They are text, so they are passed back explicitly.
+    """
+    found = []
+    directory = Path(cwd)
+    while True:
+        if (directory / "AGENTS.md").is_file():
+            found.append(str(directory / "AGENTS.md"))
+        if (directory / ".git").exists() or directory.parent == directory:
+            break
+        directory = directory.parent
+    return found[::-1]
+
+
+def opencode_config_content(args: argparse.Namespace, env: Mapping[str, str]) -> str:
+    """The worker's whole config: the user's providers, the project's AGENTS.md, the agent."""
+    config = opencode_provider_config(env)
+    instructions = project_instructions(args.cwd)
+    if instructions:
+        config["instructions"] = instructions
+    config["agents"] = {OPENCODE_AGENT: build_opencode_agent(args.access, args.add_dir)}
     return json.dumps(config, separators=(",", ":"))
 
 
-def opencode_state_dirs(env: Mapping[str, str]) -> list[str]:
-    home = Path(env.get("HOME") or Path.home())
-    dirs = []
-    for variable, default in OPENCODE_STATE_DIRS:
-        base = Path(env[variable]) if env.get(variable) else home.joinpath(*default)
-        dirs.append(str(base / "opencode"))
-    return dirs
+def _copy_opencode_credentials(source: Path, target: Path) -> None:
+    """Copy the user's database, then empty every table but the credential ones."""
+    src = sqlite3.connect(f"{source.absolute().as_uri()}?mode=ro", uri=True, timeout=10)
+    try:
+        dst = sqlite3.connect(target)
+        try:
+            src.backup(dst)
+            try:
+                tables = [row[1] for row in dst.execute("PRAGMA table_list") if row[2] == "table"]
+            except sqlite3.DatabaseError:
+                tables = [row[0] for row in dst.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'"
+                )]
+            for table in tables:
+                if table not in OPENCODE_CREDENTIAL_TABLES and not table.startswith("sqlite_"):
+                    dst.execute(f'DELETE FROM "{table.replace(chr(34), chr(34) * 2)}"')
+            dst.commit()
+            dst.execute("VACUUM")
+        finally:
+            dst.close()
+    finally:
+        src.close()
 
 
-def build_bwrap_args(args: argparse.Namespace, env: Mapping[str, str]) -> list[str]:
-    """Read-only root, private /tmp, writable opencode state, and the worktree per access.
+def prepare_opencode_profile(env: Mapping[str, str], profile: Path) -> None:
+    """Create the worker's private directories and its credential-only database."""
+    for kind in OPENCODE_XDG_DIRS:
+        (profile / kind / "opencode").mkdir(parents=True, exist_ok=True)
+    (profile / "cache" / "opencode" / "bin").mkdir(exist_ok=True)
+    source = Path(env["OPENCODE_DB"]) if env.get("OPENCODE_DB") else opencode_user_dir("data", env) / "opencode.db"
+    if source.is_file():
+        try:
+            _copy_opencode_credentials(source, profile / "data" / "opencode" / "opencode.db")
+        except sqlite3.Error as exc:
+            raise OSError(f"Cannot copy opencode credentials from {source}: {exc}") from exc
 
+
+def opencode_profile_env(env: Mapping[str, str], profile: Path) -> dict[str, str]:
+    """The environment that points opencode, and only opencode's own paths, at the profile."""
+    child = {key: value for key, value in env.items() if not key.startswith("OPENCODE_") or key in OPENCODE_KEPT_ENV}
+    for kind, (variable, _) in OPENCODE_XDG_DIRS.items():
+        child[variable] = str(profile / kind)
+    child.update(
+        OPENCODE_CONFIG_DIR=str(profile / "config" / "opencode"),
+        OPENCODE_DB=str(profile / "data" / "opencode" / "opencode.db"),
+        OPENCODE_DISABLE_PROJECT_CONFIG="1",
+        OPENCODE_DISABLE_CLAUDE_CODE="1",
+        OPENCODE_DISABLE_AUTOUPDATE="1",
+    )
+    return child
+
+
+def build_bwrap_args(args: argparse.Namespace, env: Mapping[str, str], profile: Path) -> list[str]:
+    """Read-only root, private /tmp, the writable profile, and the worktree per access.
+
+    The user's opencode directories stay read-only. The tools opencode downloads
+    (ripgrep, the PTY helper) are shared read-only so they are not fetched per run.
     The network stays shared because the worker must reach its provider. A new PID
     namespace ends every process the worker started when it exits or is killed.
     """
     cmd = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-    for state_dir in opencode_state_dirs(env):
-        cmd.extend(["--bind", state_dir, state_dir])
+    if Path(OPENCODE_SYSTEM_CONFIG).is_dir():
+        cmd.extend(["--tmpfs", OPENCODE_SYSTEM_CONFIG])
+    cmd.extend(["--bind", str(profile), str(profile)])
+    tools = opencode_user_dir("cache", env) / "bin"
+    if tools.is_dir():
+        cmd.extend(["--ro-bind", str(tools), str(profile / "cache" / "opencode" / "bin")])
     if args.access == "workspace-write":
         cmd.extend(["--bind", args.cwd, args.cwd])
         for extra_dir in args.add_dir:
@@ -311,6 +484,14 @@ def opencode_model(args: argparse.Namespace) -> str:
     return f"{args.model}#{args.effort}" if args.effort else args.model
 
 
+def opencode_sandboxed(
+    args: argparse.Namespace, binary: str, opencode_args: list[str], *,
+    bwrap: str | None, env: Mapping[str, str], profile: Path,
+) -> list[str]:
+    """Any opencode command, run the way the worker runs."""
+    return [bwrap or "bwrap", *build_bwrap_args(args, env, profile), "--", binary, *opencode_args]
+
+
 def build_command(
     args: argparse.Namespace,
     binary: str,
@@ -318,6 +499,7 @@ def build_command(
     *,
     bwrap: str | None = None,
     env: Mapping[str, str] | None = None,
+    profile: Path | None = None,
 ) -> tuple[list[str], str | None]:
     if args.harness == "codex":
         cmd = [
@@ -406,29 +588,29 @@ def build_command(
         return cmd, prompt_text
 
     if args.harness == "opencode":
-        cmd = [bwrap or "bwrap", *build_bwrap_args(args, os.environ if env is None else env), "--", binary]
-        cmd.extend(
-            [
-                "run",
-                # The shared background service would ignore the worker's config.
-                "--standalone",
-                "--format",
-                "json",
-                "--title",
-                OPENCODE_TITLE,
-                "--archived",
-                "--agent",
-                OPENCODE_AGENT,
-                "--model",
-                opencode_model(args),
-            ]
+        if profile is None:
+            raise ValueError("opencode needs a worker profile.")
+        opencode_args = [
+            "run",
+            # The shared background service would ignore the worker's config.
+            "--standalone",
+            "--format", "json",
+            "--title", OPENCODE_TITLE,
+            "--archived",
+            "--agent", OPENCODE_AGENT,
+            "--model", opencode_model(args),
+        ]
+        cmd = opencode_sandboxed(
+            args, binary, opencode_args, bwrap=bwrap, env=os.environ if env is None else env, profile=profile,
         )
         return cmd, prompt_text
 
     raise ValueError(f"Unsupported harness: {args.harness}")
 
 
-def build_child_env(args: argparse.Namespace, env: Mapping[str, str], depth: int) -> dict[str, str]:
+def build_child_env(
+    args: argparse.Namespace, env: Mapping[str, str], depth: int, profile: Path | None = None,
+) -> dict[str, str]:
     child_env = dict(env)
     child_env[DEPTH_ENV_VAR] = str(depth + 1)
     if args.harness == "claude":
@@ -438,8 +620,10 @@ def build_child_env(args: argparse.Namespace, env: Mapping[str, str], depth: int
             # This variable takes precedence over --effort.
             child_env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
     if args.harness == "opencode":
+        if profile is None:
+            raise ValueError("opencode needs a worker profile.")
+        child_env = opencode_profile_env(child_env, profile)
         child_env["OPENCODE_CONFIG_CONTENT"] = opencode_config_content(args, env)
-        child_env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
     return child_env
 
 
@@ -782,9 +966,12 @@ def parse_opencode_output(
     warnings: list[str] = []
     stream_errors: list[str] = []
     errors: list[str] = []
+    # Each step of a run is its own message. Text and finish reason are kept per
+    # message, in the order the steps started, so an earlier step's text is never
+    # taken for the final answer.
+    steps: list[str] = []
     texts: dict[str, list[str]] = {}
-    last_text_message: str | None = None
-    finish_reason: str | None = None
+    reasons: dict[str, str] = {}
 
     for line_number, line in enumerate(stdout_text.splitlines(), 1):
         stripped = line.strip()
@@ -800,16 +987,19 @@ def parse_opencode_output(
             continue
         part = event.get("part") if isinstance(event.get("part"), dict) else {}
         ev_type = event["type"]
+        message = part.get("messageID")
+        in_step = ev_type in ("step_start", "text", "tool_use", "step_finish") and isinstance(message, str)
+        if in_step and message not in texts:
+            steps.append(message)
+            texts[message] = []
         if ev_type == "tool_use":
             refusal = _opencode_refusal(part)
             if refusal:
                 warnings.append(refusal)
-        elif ev_type == "text" and isinstance(part.get("text"), str):
-            message = str(part.get("messageID"))
-            texts.setdefault(message, []).append(part["text"])
-            last_text_message = message
-        elif ev_type == "step_finish":
-            finish_reason = part.get("reason") if isinstance(part.get("reason"), str) else "unknown"
+        elif ev_type == "text" and in_step and isinstance(part.get("text"), str):
+            texts[message].append(part["text"])
+        elif ev_type == "step_finish" and in_step:
+            reasons[message] = part.get("reason") if isinstance(part.get("reason"), str) else "unknown"
         elif ev_type == "error":
             error = event.get("error")
             if isinstance(error, dict):
@@ -817,7 +1007,14 @@ def parse_opencode_output(
             else:
                 errors.append(str(error or "opencode error"))
 
-    joined = "".join(texts[last_text_message]) if last_text_message is not None else ""
+    final = steps[-1] if steps else None
+    finish_reason = reasons.get(final) if final is not None else None
+    # Steps cut by the output limit are continued by the next one, so they are part
+    # of the answer.
+    answer_steps = [final] if final is not None else []
+    while len(answer_steps) < len(steps) and reasons.get(steps[-len(answer_steps) - 1]) == "length":
+        answer_steps.insert(0, steps[-len(answer_steps) - 1])
+    joined = "".join("".join(texts[step]) for step in answer_steps)
     response = joined if joined.strip() else None
 
     if warnings:
@@ -834,11 +1031,15 @@ def parse_opencode_output(
     if stream_errors:
         return False, "invalid_output", None, None, warnings, "; ".join(stream_errors)
     if finish_reason is None:
-        return False, "invalid_output", None, None, warnings, "opencode finished no step."
+        return False, "invalid_output", None, None, warnings, "opencode's last step did not finish."
     if finish_reason == "tool-calls":
         return False, "invalid_output", None, None, warnings, "opencode stopped after tool calls without an answer."
+    if finish_reason == "length":
+        return False, "invalid_output", None, None, warnings, "opencode's answer was cut at the output token limit."
+    if finish_reason != "stop":
+        return False, "invalid_output", None, None, warnings, f"opencode's last step finished with '{finish_reason}'."
     if response is None:
-        return False, "invalid_output", None, None, warnings, "opencode returned an empty response."
+        return False, "invalid_output", None, None, warnings, "opencode's final step returned no text."
     return True, "completed", response, None, warnings, None
 
 
@@ -1260,6 +1461,19 @@ def run_delegation(
     argv: list[str],
     env: Mapping[str, str] | None = None,
 ) -> tuple[int, dict]:
+    cleanups: list = []
+    try:
+        return _run_delegation(argv, env, cleanups)
+    finally:
+        for cleanup in cleanups:
+            cleanup()
+
+
+def _run_delegation(
+    argv: list[str],
+    env: Mapping[str, str] | None,
+    cleanups: list,
+) -> tuple[int, dict]:
     started = time.monotonic()
     active_env = dict(os.environ if env is None else env)
     args = None
@@ -1358,16 +1572,27 @@ def run_delegation(
     except (OSError, ValueError, RuntimeError) as exc:
         return finish(EXIT_INVALID_ARGS, "invalid_args", f"Invalid artifact path: {exc}")
 
+    profile = None
+    bwrap = None
     try:
-        child_env = build_child_env(args, active_env, depth)
-        bwrap = shutil.which("bwrap", path=active_env.get("PATH", "")) if args.harness == "opencode" else None
         if args.harness == "opencode":
             if "#" in args.model and args.effort:
                 raise ValueError("--effort cannot be combined with a #variant in --model.")
-            for state_dir in opencode_state_dirs(active_env):
-                Path(state_dir).mkdir(parents=True, exist_ok=True)
+            bwrap = shutil.which("bwrap", path=active_env.get("PATH", ""))
+            opencode_config_content(args, active_env)
+    except ValueError as exc:
+        return finish(EXIT_INVALID_ARGS, "invalid_args", f"Invalid input: {exc}")
+    if args.harness == "opencode":
+        try:
+            profile = Path(tempfile.mkdtemp(prefix="superpowers-hybrid-opencode-"))
+            cleanups.append(lambda: shutil.rmtree(profile, ignore_errors=True))
+            prepare_opencode_profile(active_env, profile)
+        except OSError as exc:
+            return finish(EXIT_FAILED, "failed", f"Could not prepare the opencode worker profile: {exc}")
+    try:
+        child_env = build_child_env(args, active_env, depth, profile)
         cmd, stdin_text = build_command(
-            args, str(Path(binary).absolute()), prompt_text, bwrap=bwrap, env=active_env,
+            args, str(Path(binary).absolute()), prompt_text, bwrap=bwrap, env=active_env, profile=profile,
         )
     except (OSError, ValueError) as exc:
         return finish(EXIT_INVALID_ARGS, "invalid_args", f"Invalid input: {exc}")

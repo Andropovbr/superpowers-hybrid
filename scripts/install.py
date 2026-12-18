@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Mapping
 
 PLUGIN_NAME = "superpowers-hybrid"
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -29,17 +30,38 @@ DEFAULT_CONFIG = {
 }
 
 
-def _targets(home: Path, bin_dir: Path | None) -> tuple[Path, Path, Path, Path, Path, Path, Path]:
+def _config_home(home: Path, env: Mapping[str, str]) -> Path:
+    """XDG base directory rule: XDG_CONFIG_HOME when set to an absolute path, else ~/.config."""
+    value = env.get("XDG_CONFIG_HOME", "")
+    return Path(value) if value and Path(value).is_absolute() else home / ".config"
+
+
+def _resolve_home(home: Path | None, env: Mapping[str, str] | None) -> tuple[Path, Path]:
+    """The home directory and the config directory for one run.
+
+    With an explicit --home and no explicit env, the process's XDG_CONFIG_HOME is not
+    used, so an install into another home never writes into the caller's config.
+    """
+    if home is None:
+        home_dir = Path.home()
+        active_env = os.environ if env is None else env
+    else:
+        home_dir = Path(home)
+        active_env = env or {}
+    return home_dir, _config_home(home_dir, active_env)
+
+
+def _targets(home: Path, bin_dir: Path | None, config_home: Path) -> tuple[Path, Path, Path, Path, Path, Path, Path]:
     resolved_bin = bin_dir if bin_dir is not None else (home / ".local" / "bin")
     cli_link = resolved_bin / "delegate-cli"
     chain_link = resolved_bin / "delegate-chain"
     codex_skill_link = home / ".agents" / "skills" / PLUGIN_NAME
     claude_skill_link = home / ".claude" / "skills" / PLUGIN_NAME
     # opencode also reads the two links above, unless OPENCODE_DISABLE_CLAUDE_CODE is set.
-    opencode_skill_link = home / ".config" / "opencode" / "skills" / PLUGIN_NAME
+    opencode_skill_link = config_home / "opencode" / "skills" / PLUGIN_NAME
     # Read-only agent for opencode native subagents.
-    opencode_reader_link = home / ".config" / "opencode" / "agents" / "hybrid-reader.md"
-    config_file = home / ".config" / PLUGIN_NAME / "config.json"
+    opencode_reader_link = config_home / "opencode" / "agents" / "hybrid-reader.md"
+    config_file = config_home / PLUGIN_NAME / "config.json"
     return (
         cli_link, chain_link, codex_skill_link, claude_skill_link, opencode_skill_link,
         opencode_reader_link, config_file,
@@ -125,16 +147,17 @@ def install_all(
     *,
     home: Path | None = None,
     bin_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
     skip_agy_plugin: bool = False,
     agy_bin: str | None = None,
     dry_run: bool = False,
     force: bool = False,
     init_config: bool = False,
 ) -> dict:
-    home_dir = Path(home) if home is not None else Path.home()
+    home_dir, config_home = _resolve_home(home, env)
     (
         cli_link, chain_link, codex_link, claude_link, opencode_link, reader_link, config_file,
-    ) = _targets(home_dir, bin_dir)
+    ) = _targets(home_dir, bin_dir, config_home)
 
     # Detect collisions at every destination before changing any link.
     cli_state = _ensure_symlink(cli_link, DELEGATE_CLI_SRC, force=force, dry_run=True)
@@ -194,14 +217,15 @@ def uninstall_all(
     *,
     home: Path | None = None,
     bin_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
     skip_agy_plugin: bool = False,
     agy_bin: str | None = None,
     dry_run: bool = False,
 ) -> dict:
-    home_dir = Path(home) if home is not None else Path.home()
+    home_dir, config_home = _resolve_home(home, env)
     (
         cli_link, chain_link, codex_link, claude_link, opencode_link, reader_link, config_file,
-    ) = _targets(home_dir, bin_dir)
+    ) = _targets(home_dir, bin_dir, config_home)
 
     cli_state = _remove_owned_symlink(cli_link, DELEGATE_CLI_SRC, dry_run=dry_run)
     chain_state = _remove_owned_symlink(chain_link, DELEGATE_CHAIN_SRC, dry_run=dry_run)
@@ -236,12 +260,13 @@ def check_status(
     *,
     home: Path | None = None,
     bin_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
     agy_bin: str | None = None,
 ) -> dict:
-    home_dir = Path(home) if home is not None else Path.home()
+    home_dir, config_home = _resolve_home(home, env)
     (
         cli_link, chain_link, codex_link, claude_link, opencode_link, reader_link, config_file,
-    ) = _targets(home_dir, bin_dir)
+    ) = _targets(home_dir, bin_dir, config_home)
 
     def _inspect_link(link_path: Path, expected: Path) -> str:
         if link_path.is_symlink():

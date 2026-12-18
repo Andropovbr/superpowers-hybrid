@@ -26,13 +26,25 @@ Work: opencode as fourth harness, on branch `feat/opencode-support` (from `main`
   `gemini-4-neon-low` (`LEARNINGS.md`). It found two problems: the Windows `codex`
   binary cannot run from WSL, and Claude workers could not run commands with `$?`
   (fixed). Gates 1, 2 and 3 held, including two real Gate 3 stops.
+- **Review fixes (2026-12-18):** private worker profile (no plugins or MCP from any
+  config; credentials and provider settings carried over; opencode dirs read-only),
+  final-step output validation, literal cooldown scopes covering every `#variant`,
+  XDG-aware installer, and sandbox-refusal evidence in the write smokes. Offline
+  suite passes; real-binary checks are listed in `LEARNINGS.md` and the PR notes.
 - **Next:** push and open the PR.
 
 Technical debt and limitations (opencode):
 
 - `observed_model` is always `null` for opencode.
-- The worker can write opencode's own state (credentials, session database) and has
-  network access from `shell` in both modes.
+- The worker has network access from `shell` in both modes.
+- Tokens refreshed during a worker run stay in the discarded profile. A provider that
+  rotates refresh tokens could then need a new login. Untested with a real OAuth
+  provider; no provider is logged in on this machine.
+- The worker's `shell` sees `XDG_*` pointing into the temporary profile, so tools
+  that keep config under `XDG_CONFIG_HOME` (for example `git`'s
+  `~/.config/git/config`) do not see the user's files there.
+- Each run copies opencode's database (SQLite backup, then emptied). A very large
+  session history makes that copy slower.
 - Quota and rate-limit classification comes from opencode and was verified only with
   an OpenAI-compatible fake. Anthropic, OpenCode Zen (`free-limit`, `go-limit`) and
   ChatGPT errors are unverified.

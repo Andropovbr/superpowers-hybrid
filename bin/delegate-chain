@@ -426,6 +426,14 @@ class CooldownStore:
             return False
         if entry["scope"] == "account":
             return True
+        if entry["harness"] == "opencode":
+            # opencode IDs are exact strings: "prov.a" and "prov-a" are different
+            # providers. A limit on a model covers every variant of it (model#variant).
+            model_id = candidate["model"].partition("#")[0]
+            kind, _, limited = entry["scope"].partition(":")
+            if kind == "provider":
+                return model_id.partition("/")[0] == limited
+            return kind == "model" and model_id == limited
         if entry["scope"].startswith("provider:"):
             provider = candidate["model"].partition("/")[0]
             return _normalize(provider) == _normalize(entry["scope"].partition(":")[2])
@@ -436,11 +444,13 @@ class CooldownStore:
     def record(self, envelope: dict, models: list[str]) -> None:
         scope = envelope["quota_scope"]
         exact = False
-        if scope.startswith("model:"):
+        if envelope["harness"] == "opencode":
+            # The scope itself names the provider or the model, without its variant.
+            models = [scope.partition(":")[2]]
+        elif scope.startswith("model:"):
             limited = _normalize(scope.partition(":")[2])
             # Codex names a limit, not a model ID, so only the exact model that failed is known.
-            # opencode names the full provider/model ID, which also matches only itself.
-            exact = envelope["harness"] in ("codex", "opencode")
+            exact = envelope["harness"] == "codex"
             models = [limited]
             if envelope["harness"] == "codex":
                 models += [_normalize(envelope[key]) for key in ("requested_model", "observed_model") if envelope[key]]

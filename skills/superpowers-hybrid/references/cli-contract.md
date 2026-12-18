@@ -36,10 +36,19 @@ Notes:
 - `opencode` takes `--model provider/model`. `--effort` selects the model variant
   `provider/model#<effort>`; a variant the model does not offer fails. A `#variant`
   in `--model` cannot be combined with `--effort`.
-- `opencode` workers read the project's `AGENTS.md` (or `CLAUDE.md`) and its
-  `opencode.json`, but cannot widen their access, use skills, MCP tools, the web, or
-  subagents. They need `bwrap` on `PATH` in both access modes. An existing
-  `OPENCODE_CONFIG_CONTENT` must be a JSON object; the adapter adds its agent to it.
+- `opencode` workers run on a private, temporary profile. They load no plugins, MCP
+  servers or agents: neither the project's `opencode.json` and `.opencode/` nor the
+  user's global config or `~/.claude`. From the user's own config (global files,
+  `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`) only the provider keys (`providers`,
+  `provider`, `enabled_providers`, `disabled_providers`) are kept, and the stored
+  credentials are copied into the profile. The project's `AGENTS.md` files, from the
+  repository root to `--cwd`, are passed as instructions. Workers cannot use skills,
+  MCP tools, the web, or subagents, and need `bwrap` on `PATH` in both access modes.
+  An invalid global config or a non-object `OPENCODE_CONFIG_CONTENT` is
+  `invalid_args`.
+- An `opencode` run is `completed` only when its last step finished with `stop` and
+  has text. The answer is that step's text, joined to earlier steps cut at the output
+  limit; text from earlier steps that called tools is never the answer.
 - `claude` with `workspace-write` needs `bwrap` and `socat` on `PATH`. Without them
   the adapter refuses to launch the worker.
 - No `--resume` flag exists in V1: every external call is independent and relies
@@ -137,7 +146,8 @@ delegate-chain \
 
 On `usage_limit`, it saves a cooldown until the reset and skips that candidate in later
 runs. An `opencode` limit covers the candidates of the same provider (`provider:<id>`),
-or only the same `provider/model` for `model:` scopes. On `rate_limit`, it waits, tries the same candidate once more, and then moves on.
+or only the same `provider/model`, in every `#variant`, for `model:` scopes. opencode
+IDs are compared literally. On `rate_limit`, it waits, tries the same candidate once more, and then moves on.
 
 | Option | Config key | Default | Meaning |
 | :--- | :--- | :---: | :--- |
@@ -192,12 +202,16 @@ Exit codes and statuses are those of `delegate-cli`.
   move into another group or session can survive and their remaining output may
   be unavailable after the bounded wait.
 - `opencode` has no sandbox of its own, so the adapter runs the whole worker inside
-  `bwrap`: `/` read-only, a private `/tmp`, and writable opencode data, state, and
-  cache directories. `workspace-write` adds `--cwd` and `--add-dir`; in `read-only`
-  the worktree stays read-only. Network access stays open, also for `shell`. The
-  worker can write opencode's own state, including its credentials and session
-  database. A new PID namespace ends every process the worker started, including
-  ones that called `setsid`.
+  `bwrap`: `/` read-only, a private `/tmp`, and a writable private profile that holds
+  opencode's config, data, state and cache for that run and is deleted afterwards.
+  The user's opencode directories stay read-only; the tools opencode downloaded
+  (ripgrep, the PTY helper) are shared read-only. `workspace-write` adds `--cwd` and
+  `--add-dir`; in `read-only` the worktree stays read-only. Network access stays open,
+  also for `shell`. A new PID namespace ends every process the worker started,
+  including ones that called `setsid`.
+- The profile's database is a copy with only the credential tables. A token that
+  opencode refreshes during the run is not written back, so a provider that rotates
+  refresh tokens may require a new login in the user's own opencode.
 - `opencode` tools follow a generated agent that denies everything except `read`,
   `glob`, and `grep` (plus `edit` and `shell` for `workspace-write`) and denies paths
   outside `--cwd` and `--add-dir`. A refused call is `permission_blocked`. A write

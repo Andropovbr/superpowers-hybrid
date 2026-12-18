@@ -327,6 +327,26 @@ class CooldownTests(ChainTestCase):
         _, result = self.run_chain(("opencode", "prov/m1", "default"), ("opencode", "prov/m1-mini", "default"))
         self.assertEqual([a["status"] for a in result["attempts"]], ["skipped_cooldown", "completed"])
 
+    def test_opencode_model_limit_covers_every_variant_of_that_model(self):
+        self.plan(opencode=[opencode_limit("provider.model-budget-limit"), opencode_ok()])
+        _, result = self.run_chain(
+            ("opencode", "prov/m1", "default"), ("opencode", "prov/m1#high", "default"),
+            ("opencode", "prov/m1", "low"), ("opencode", "prov/m2#high", "default"))
+        self.assertEqual(result["attempts"][0]["quota_scope"], "model:prov/m1")
+        self.assertEqual([a["status"] for a in result["attempts"]],
+                         ["quota_exhausted", "skipped_cooldown", "skipped_cooldown", "completed"])
+        self.assertEqual(self.calls(), [["opencode", "prov/m1"], ["opencode", "prov/m2#high"]])
+
+    def test_opencode_scopes_compare_ids_literally(self):
+        # Normalizing would make each of these pairs collide.
+        self.plan(opencode=[opencode_limit("provider.model-budget-limit"), opencode_ok(),
+                            opencode_limit(), opencode_ok()])
+        _, by_model = self.run_chain(("opencode", "prov/m1.5", "default"), ("opencode", "prov/m1-5", "default"))
+        self.assertEqual([a["status"] for a in by_model["attempts"]], ["quota_exhausted", "completed"])
+        _, by_provider = self.run_chain(("opencode", "prov.a/m1", "default"), ("opencode", "prov-a/m1", "default"))
+        self.assertEqual(by_provider["attempts"][0]["quota_scope"], "provider:prov.a")
+        self.assertEqual([a["status"] for a in by_provider["attempts"]], ["quota_exhausted", "completed"])
+
     def test_family_limit_skips_only_that_family(self):
         self.plan(claude=[claude_limit("seven_day_opus"), claude_ok()])
         _, result = self.run_chain(

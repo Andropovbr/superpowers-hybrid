@@ -156,6 +156,41 @@ print("ok")
         self.assertFalse(link.is_symlink())
         self.assertTrue(source.is_file())
 
+    def test_opencode_links_and_config_follow_xdg_config_home(self):
+        mod = load_installer()
+        xdg = Path(self.tmp.name) / "xdg-config"
+        skill = xdg / "opencode" / "skills" / "superpowers-hybrid"
+        reader = xdg / "opencode" / "agents" / "hybrid-reader.md"
+        config = xdg / "superpowers-hybrid" / "config.json"
+        # The default run, as from the command line: HOME and XDG_CONFIG_HOME from the environment.
+        with patch.dict(os.environ, {"HOME": str(self.fake_home), "XDG_CONFIG_HOME": str(xdg)}):
+            self.assertEqual(mod.check_status()["opencode_skill"]["status"], "not_installed")
+            res = mod.install_all(skip_agy_plugin=True, init_config=True)
+            self.assertEqual(res["opencode_skill"], {"path": str(skill), "status": "linked"})
+            self.assertEqual(res["opencode_reader_agent"], {"path": str(reader), "status": "linked"})
+            self.assertTrue(skill.is_symlink() and reader.is_symlink() and config.is_file())
+            self.assertFalse((self.fake_home / ".config").exists())
+            status = mod.check_status()
+            self.assertEqual((status["opencode_skill"]["status"], status["opencode_reader_agent"]["status"]),
+                             ("installed", "installed"))
+            res = mod.uninstall_all(skip_agy_plugin=True)
+            self.assertEqual((res["opencode_skill"]["status"], res["opencode_reader_agent"]["status"]),
+                             ("removed", "removed"))
+            self.assertFalse(skill.is_symlink() or reader.is_symlink())
+
+    def test_relative_or_inherited_xdg_config_home_is_not_used(self):
+        mod = load_installer()
+        default = self.fake_home / ".config" / "opencode" / "skills" / "superpowers-hybrid"
+        relative = mod.install_all(home=self.fake_home, skip_agy_plugin=True, env={"XDG_CONFIG_HOME": "rel/cfg"})
+        self.assertEqual(relative["opencode_skill"]["path"], str(default))
+        mod.uninstall_all(home=self.fake_home, skip_agy_plugin=True)
+        # An explicit --home never writes into the caller's own XDG config directory.
+        caller = Path(self.tmp.name) / "caller-config"
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(caller)}):
+            res = mod.install_all(home=self.fake_home, skip_agy_plugin=True)
+        self.assertEqual(res["opencode_skill"]["path"], str(default))
+        self.assertFalse(caller.exists())
+
     def test_opencode_reader_agent_denies_everything_but_workspace_reads(self):
         text = (REPO_ROOT / "opencode" / "agents" / "hybrid-reader.md").read_text(encoding="utf-8")
         frontmatter = text.split("---", 2)[1]

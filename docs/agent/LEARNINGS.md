@@ -99,8 +99,8 @@ JSON output.
   the served model.
 - **Permissions:** rules are `{action, resource, effect}` and the last match wins.
   Agent rules from `OPENCODE_CONFIG_CONTENT` are appended after the project's
-  `opencode.json` and `.opencode/opencode.json` rules (`opencode debug agents`), so an
-  agent that starts with `* * deny` cannot be widened by the project.
+  `opencode.json` and `.opencode/opencode.json` rules (`opencode debug agents`). The
+  worker now loads no project config at all (see "worker isolation" below).
 - A denied action removes the tool from the request. A call to it fails with
   `No tool named "<x>" is currently available`. Paths outside the workspace fail with
   `Permission denied: external_directory` for `read`, `grep`, `glob`, `write`, and
@@ -184,3 +184,28 @@ from the project's `opencode.json`, driven turn by turn with `opencode run --ses
   write to `/var/tmp` (`Read-only file system`).
 - Costs stayed small: one plan and two implementation calls on `haiku` (39 s, 25 s,
   and the rerun), one review on `gemini-4-neon-low`.
+
+## opencode worker isolation and output (review fixes, 2026-12-18)
+
+Verified with opencode 2.6.4, a disposable HOME under `/var/tmp`, a legacy
+`auth.json` credential and a local fake provider (the scratch harness is not in the
+repo).
+
+- Config sources (from the binary): `/etc/opencode`, the config dir
+  (`OPENCODE_CONFIG_DIR`, else `XDG_CONFIG_HOME/opencode`), `~/.claude`, `~/.agents`,
+  and in every directory from the repo root to `--cwd`: `opencode.json[c]`,
+  `.opencode/` and `.opencode/plugins/`. Plugins come from config `plugins` entries
+  and from `plugins/` dirs; local MCP servers from `mcp.servers`. `~/.agents/plugins`
+  and `~/.claude/plugins` are not plugin locations.
+- `OPENCODE_DISABLE_PROJECT_CONFIG=1` stops all project sources, including the
+  project's `AGENTS.md`; the config key `instructions` (list of paths) brings it back.
+- V2 keeps credentials in `opencode.db` (tables `credential`, `env_secret`,
+  `account*`); the first start migrates `auth.json` into it. `OPENCODE_DB` selects
+  the file. A credential-only copy of the database authenticated the fake provider.
+- Each step of a run has its own `messageID` on `step_start`, `text`, `tool_use` and
+  `step_finish`. A preamble step (`tool-calls`) followed by an empty `stop` step made
+  the old parser return the preamble as `completed`. On `length`, opencode itself
+  continues twice and then emits an `error` (`output-limit`), so a bare `length`
+  finish does not occur in 2.6.4 runs; it is still treated as `invalid_output`.
+- A disposable HOME under `/tmp` is invisible inside the worker, because `bwrap`
+  mounts a private `/tmp`. Test homes must live elsewhere.
