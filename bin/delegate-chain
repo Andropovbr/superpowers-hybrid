@@ -278,7 +278,7 @@ def check_tree(args: argparse.Namespace, env: Mapping[str, str], before: dict | 
 
 def _query_json(harness: str, args: list[str], env: Mapping[str, str], timeout: float) -> dict | None:
     """Run a status command that makes no model call."""
-    binary = delegate.resolve_binary(harness, env)
+    binary, _ = delegate.resolve_binary(harness, env)
     if not binary:
         return None
     try:

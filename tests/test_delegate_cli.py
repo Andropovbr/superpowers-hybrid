@@ -304,6 +304,67 @@ print(json.dumps({"type": "error", "message": "model rejected"}))
         self.assertEqual(result["status"], "invalid_output")
         self.assertIn("model rejected", result["error"])
 
+    def _windows_mountinfo(self, windows_dir: Path) -> Path:
+        # Real WSL2 lines: the root is ext4, a Windows drive is 9p with aname=drvfs.
+        # The space in the mount point is escaped as \040, as the kernel writes it.
+        point = str(windows_dir.resolve()).replace(" ", "\\040")
+        mountinfo = self.root / "mountinfo"
+        mountinfo.write_text(
+            "85 69 8:48 / / rw,relatime - ext4 /dev/sdd rw,discard\n"
+            f"134 85 0:57 / {point} rw,noatime - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000\n",
+            encoding="utf-8",
+        )
+        return mountinfo
+
+    def test_windows_mount_detection_reads_drvfs_and_nested_mounts(self):
+        info = (
+            "1 0 8:1 / / rw - ext4 /dev/sdd rw\n"
+            "2 1 0:5 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\\n"
+            "3 2 0:6 / /mnt/c/linux rw - ext4 /dev/sde rw\n"
+            "4 1 0:7 / /mnt/d rw - drvfs D:\\134 rw\n"
+            "5 1 0:8 / /mnt/wsl rw - tmpfs none rw\n"
+            "6 1 0:9 / /mnt/my\\040drive rw - 9p E:\\134 rw,aname=drvfs\n"
+        )
+        self.assertTrue(self.mod.is_windows_mount("/mnt/c/Users/x/npm/codex", info))
+        self.assertTrue(self.mod.is_windows_mount("/mnt/d/tool", info))
+        self.assertTrue(self.mod.is_windows_mount("/mnt/my drive/tool", info))
+        self.assertFalse(self.mod.is_windows_mount("/mnt/c/linux/codex", info))
+        self.assertFalse(self.mod.is_windows_mount("/mnt/cc/codex", info))
+        self.assertFalse(self.mod.is_windows_mount("/mnt/wsl/codex", info))
+        self.assertFalse(self.mod.is_windows_mount("/usr/bin/codex", info))
+        self.assertFalse(self.mod.is_windows_mount("/usr/bin/codex", ""))
+
+    def test_windows_binary_on_path_is_skipped_for_a_linux_one(self):
+        windows_dir = self.root / "win dir"
+        linux_dir = self.root / "linux"
+        windows_dir.mkdir()
+        linux_dir.mkdir()
+        self.mod.MOUNTINFO = self._windows_mountinfo(windows_dir)
+        for directory in (windows_dir, linux_dir):
+            stub = directory / "codex"
+            stub.write_text("#!/bin/sh\n", encoding="utf-8")
+            stub.chmod(0o755)
+        env = {"PATH": f"{windows_dir}{os.pathsep}{linux_dir}"}
+        self.assertEqual(
+            self.mod.resolve_binary("codex", env), (str(linux_dir / "codex"), [str(windows_dir / "codex")])
+        )
+        override = {"PATH": "", "SUPERPOWERS_HYBRID_CODEX_BIN": str(windows_dir / "codex")}
+        self.assertEqual(self.mod.resolve_binary("codex", override), (None, [str(windows_dir / "codex")]))
+
+    def test_only_a_windows_binary_reports_missing_binary_without_launching(self):
+        windows_dir = self.root / "win"
+        windows_dir.mkdir()
+        self.mod.MOUNTINFO = self._windows_mountinfo(windows_dir)
+        launched = self.root / "launched"
+        stub = windows_dir / "codex"
+        stub.write_text(f"#!/bin/sh\ntouch {launched}\n", encoding="utf-8")
+        stub.chmod(0o755)
+        code, result = self.mod.run_delegation(self._base_argv("codex"), env={"PATH": str(windows_dir)})
+        self.assertEqual((code, result["status"]), (self.mod.EXIT_MISSING_BINARY, "missing_binary"))
+        self.assertIn("Windows executable", result["error"])
+        self.assertIn(str(stub), result["error"])
+        self.assertFalse(launched.exists())
+
     def test_timeout_missing_binary_and_recursion_block_return_contract_codes(self):
         # Recursion block
         code_rec, res_rec = self.mod.run_delegation(

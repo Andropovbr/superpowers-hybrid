@@ -228,7 +228,7 @@ def _opencode_declared_read_only(delegate_bin: str, model: str, repo_dir: Path, 
     argv = ["--harness", "opencode", "--model", model, "--access", "read-only", "--cwd", str(repo_dir),
             "--prompt-file", "-", "--output-file", "o", "--log-file", "l"]
     env = delegate.build_child_env(delegate.parse_args(argv), _disposable_git_env(), 0)
-    binary = delegate.resolve_binary("opencode", env)
+    binary, _ = delegate.resolve_binary("opencode", env)
     if not binary:
         return False
     try:

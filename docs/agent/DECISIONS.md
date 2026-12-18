@@ -130,3 +130,8 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
 - Superpowers for an opencode controller is loaded as a plugin through
   `opencode.json` (the documented V2 form). In the test it lived in the disposable
   project's config; the global opencode config was left untouched.
+- `resolve_binary` skips executables on a Windows drive mount and returns them
+  separately; with no Linux one, `delegate-cli` reports `missing_binary` naming them
+  and never launches. Detection reads `/proc/self/mountinfo` (longest matching mount,
+  type `drvfs` or `aname=drvfs`) rather than the `/mnt/` prefix, which `wsl.conf` can
+  change. `delegate-chain` status queries also skip them.

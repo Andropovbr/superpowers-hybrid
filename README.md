@@ -176,7 +176,10 @@ operation that still lacks evidence remains inconclusive.
 
 ## Known V1 Limitations
 
-- Targets Linux/WSL only (Python 3.10+ stdlib).
+- Targets Linux/WSL only (Python 3.10+ stdlib). Under WSL, a harness CLI installed
+  on Windows (for example `codex` from npm under `/mnt/c`) cannot use Linux paths.
+  `delegate-cli` skips such executables on `PATH` and reports `missing_binary` when
+  only a Windows one exists; install the Linux build.
 - No `--resume` on external CLI workers; follow-up fixes run as independent
   artifact-backed invocations using Superpowers briefs/reports.
 - Antigravity `read-only` isolation relies on ephemeral `--settings` deny rules

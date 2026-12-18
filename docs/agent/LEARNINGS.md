@@ -174,6 +174,8 @@ from the project's `opencode.json`, driven turn by turn with `opencode run --ses
 - **Codex on WSL:** the only `codex` here is the Windows npm binary under `/mnt/c`.
   It failed at once with `Failed to open last message file ...: path contains a
   reparse point` for a Linux `-o` path. The adapter reported `failed` and Gate 3 held.
+  `/proc/self/mountinfo` shows such drives as `9p` with `aname=drvfs` on WSL2
+  (`drvfs` on WSL1); `delegate-cli` now uses that to skip them (`DECISIONS.md`).
 - **Claude Code asks about `$?`:** with the Bash sandbox and
   `autoAllowBashIfSandboxed`, `echo "exit=$?"` and any command containing `$?` still
   needed approval, so the headless worker denied it (`permission_blocked`). Plain

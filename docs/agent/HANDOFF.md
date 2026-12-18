@@ -26,7 +26,7 @@ Work: opencode as fourth harness, on branch `feat/opencode-support` (from `main`
   `gemini-4-neon-low` (`LEARNINGS.md`). It found two problems: the Windows `codex`
   binary cannot run from WSL, and Claude workers could not run commands with `$?`
   (fixed). Gates 1, 2 and 3 held, including two real Gate 3 stops.
-- **Next:** decide how to handle a Windows `codex` on WSL; then push and open the PR.
+- **Next:** push and open the PR.
 
 Technical debt and limitations (opencode):
 
@@ -37,9 +37,9 @@ Technical debt and limitations (opencode):
   an OpenAI-compatible fake. Anthropic, OpenCode Zen (`free-limit`, `go-limit`) and
   ChatGPT errors are unverified.
 - The retry cut-offs (3 for rate limits, 6 for other errors) are constants.
-- `delegate-cli` does not detect a Windows binary (for example `codex` from npm under
-  `/mnt/c`) and launches it; it then fails on Linux paths. A check that reports
-  `missing_binary` with a clear message would stop this before dispatch.
+- Under WSL, `delegate-cli` skips Windows executables (on drvfs mounts) and reports
+  `missing_binary` when only one exists. This machine has only the Windows `codex`, so
+  Codex workers cannot run here until the Linux build is installed.
 - In a plain checkout `.git` is inside `--cwd`, so a `workspace-write` worker can run
   Git writes; only in a linked worktree is the Git directory read-only. This is the
   same for the other harnesses: the controller owns Git by instruction, not by sandbox.

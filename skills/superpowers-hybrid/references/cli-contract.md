@@ -106,7 +106,7 @@ failure can still appear as `failed`.
 | `invalid_output` | `7` | Stop at Gate 3. Do not treat `process_ok: true` as success; inspect `error` and `--log-file`. |
 | `timeout` | `5` | Stop at Gate 3. The adapter sent termination to the original child process group and bounded the wait for its output. |
 | `blocked_recursion` | `3` | Stop at Gate 3. Accidental nested delegation was intercepted. |
-| `missing_binary` / `invalid_args` / `failed` | `4` / `2` / `1` | Stop at Gate 3 and report exact `error` and `--log-file`. `missing_binary` also covers the sandbox programs required by `claude` with `workspace-write` and by `opencode`. |
+| `missing_binary` / `invalid_args` / `failed` | `4` / `2` / `1` | Stop at Gate 3 and report exact `error` and `--log-file`. `missing_binary` also covers the sandbox programs required by `claude` with `workspace-write` and by `opencode`, and a harness found only as a Windows executable under WSL (on a drvfs mount such as `/mnt/c`), which cannot use Linux paths and is never launched. |
 
 ## `delegate-chain`
 
