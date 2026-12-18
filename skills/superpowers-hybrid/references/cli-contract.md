@@ -136,7 +136,8 @@ delegate-chain \
 - `--add-dir` and `--allow-nested` work as in `delegate-cli`. The prompt must be a file.
 
 On `usage_limit`, it saves a cooldown until the reset and skips that candidate in later
-runs. On `rate_limit`, it waits, tries the same candidate once more, and then moves on.
+runs. An `opencode` limit covers the candidates of the same provider (`provider:<id>`),
+or only the same `provider/model` for `model:` scopes. On `rate_limit`, it waits, tries the same candidate once more, and then moves on.
 
 | Option | Config key | Default | Meaning |
 | :--- | :--- | :---: | :--- |

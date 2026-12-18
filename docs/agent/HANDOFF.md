@@ -17,14 +17,16 @@ Work: opencode as fourth harness, on branch `feat/opencode-support` (from `main`
 - **Phase 3 (quota):** mostly done with phase 2. Detection and fixtures from the real
   CLI exist (`tests/fixtures/quota/opencode-*`). Missing: real provider errors other
   than the OpenAI-compatible fake.
-- **Next:** phase 4 (`delegate-chain`: `provider:` scope, opencode account identity),
-  phase 5 (smoke test for opencode, README pass, live smoke with a free model if the
-  user authorizes it).
+- **Phase 4 (`delegate-chain`):** done. `provider:` and exact `model:` cooldowns for
+  opencode, offline tests, and a real `--dry-run` with opencode candidates.
+- **Phase 5 (smoke and docs):** done. `smoke_test.py --harness opencode` with offline
+  tests; the live smoke with a free model passed in both modes (`LEARNINGS.md`).
+- **Next:** a real hybrid session with opencode as controller (TUI activation with
+  `@superpowers-hybrid` and a native `hybrid-reader` dispatch) and an opencode worker
+  hitting a real provider limit, to replace the fake-server quota evidence.
 
 Technical debt and limitations (opencode):
 
-- `delegate-chain` does not understand `quota_scope: provider:<id>` yet. Until phase
-  4, such a cooldown matches only by model name.
 - `observed_model` is always `null` for opencode.
 - The worker can write opencode's own state (credentials, session database) and has
   network access from `shell` in both modes.

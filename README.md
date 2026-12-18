@@ -91,6 +91,7 @@ offers. `effort` is optional:
     "implement": [
       { "harness": "codex", "model": "<codex-model-id>", "effort": "medium" },
       { "harness": "claude", "model": "<claude-alias>" },
+      { "harness": "opencode", "model": "<provider-slash-model>" },
       { "harness": "agy", "model": "<agy-model-id>" }
     ],
     "review": [
@@ -134,6 +135,7 @@ disposable `/tmp` Git repository (requires an explicit `--model` argument):
 python3 scripts/smoke_test.py --harness agy --model <model-id> --mode all
 python3 scripts/smoke_test.py --harness codex --model <model-id> --mode all
 python3 scripts/smoke_test.py --harness claude --model <alias-or-model-id> --mode all
+python3 scripts/smoke_test.py --harness opencode --model <provider/model> --mode all
 ```
 
 Use `--keep-temp` to retain the disposable repositories and raw logs for
@@ -141,7 +143,10 @@ inspection. A read-only result is inconclusive if the log lacks tool evidence
 for any of the three blocked writes. Both failed and inconclusive probes make the
 command exit nonzero. For Claude Code, the evidence is the read-only toolset that the
 CLI declares, because the write tools are removed. Its write probe also checks a
-sandboxed shell write and needs `bubblewrap` and `socat`. Validate Antigravity's rule precedence with
+sandboxed shell write and needs `bubblewrap` and `socat`. opencode does not declare its
+toolset, so its read-only evidence is a refusal in the log or, failing that, the merged
+worker rules that `opencode debug agents` reports. Its write probe also asks the shell
+to write outside the repository, under `/var/tmp`, which `bwrap` must block. Validate Antigravity's rule precedence with
 `toolPermission: "always-proceed"` in an isolated CLI profile with credentials
 available.
 
@@ -186,7 +191,8 @@ operation that still lacks evidence remains inconclusive.
   opencode's own data directories. Its quota detection relies on opencode's error
   types and was verified only against an OpenAI-compatible provider.
 - Timeout cleanup covers the original subprocess group. Descendants that move
-  into another group or session can survive.
+  into another group or session can survive, except under opencode, whose PID
+  namespace ends them.
 - `SUPERPOWERS_HYBRID_DEPTH` prevents accidental recursive delegation and is not
   a security boundary.
 - Quota detection for Antigravity is **unverified**: its patterns come from strings in

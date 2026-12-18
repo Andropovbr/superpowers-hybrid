@@ -148,3 +148,11 @@ JSON output.
   reach one extra directory while every other outside path stays denied.
 - Inside `bwrap --unshare-pid`, opencode, its pty daemon and a `setsid` child all ended
   when the run finished.
+
+## opencode live smoke
+
+- 2026-12-18, opencode 2.6.4, `opencode/deepseek-v4.1-flash-free` (free, no login):
+  `read-only` and `workspace-write` passed in 6 s and 8 s. In `read-only` the model
+  read the files and reported that no write or shell tool existed; it never called
+  one, so the log had no refusals. In `workspace-write` the shell write to `/var/tmp`
+  failed with `Read-only file system` while writes in the repository succeeded.

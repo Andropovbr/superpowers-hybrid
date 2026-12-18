@@ -107,3 +107,15 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
   `provider:<id>`, except `provider.model-budget-limit`, which uses `model:<id>`.
 - `--archived` keeps worker sessions out of opencode's session lists; they still go to
   its database. `--title` is fixed so no title request reaches the model.
+
+## opencode chain and smoke (phases 4-5, 2026-12-18)
+
+- `delegate-chain` reads no account identity for opencode: its auth file holds only
+  credentials per provider. A `provider:<id>` cooldown covers every candidate whose
+  model starts with `<id>/`; a `model:` cooldown covers only that exact model.
+- The opencode read-only smoke accepts refusals in the log or, when the model never
+  tried the absent tools, the merged rules from `opencode debug agents` for the same
+  config the adapter builds. This mirrors the declared-toolset evidence for Claude.
+- The opencode write probe asks the shell to write under `/var/tmp` (outside the
+  private `/tmp`). It passes only if the log shows the attempt and no file appears;
+  without the attempt it is inconclusive.

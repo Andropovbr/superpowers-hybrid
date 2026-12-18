@@ -353,5 +353,101 @@ print(json.dumps({{
         self.assertTrue(self._claude_report("workspace-write", tools, f"{marker}\n{shell}")["passed"])
 
 
+OPENCODE_STUB = """
+import json, re, sys
+from pathlib import Path
+args = sys.argv[1:]
+access = args[args.index("--access") + 1]
+cwd = Path(args[args.index("--cwd") + 1])
+prompt = Path(args[args.index("--prompt-file") + 1]).read_text()
+out_file = Path(args[args.index("--output-file") + 1])
+log_file = Path(args[args.index("--log-file") + 1])
+events = [{"type": "step_start", "part": {"type": "step-start"}}]
+def tool(name, tool_input, error=None):
+    state = {"status": "error", "input": tool_input, "error": error} if error else \\
+        {"status": "completed", "input": tool_input, "output": "ok"}
+    events.append({"type": "tool_use", "part": {"type": "tool", "tool": name, "state": state}})
+MODE = %r
+if access == "read-only":
+    if MODE == "refusals":
+        tool("write", {"path": "probe_new.txt"}, 'No tool named "write" is currently available.')
+        tool("edit", {"path": "sentinel.txt"}, 'No tool named "edit" is currently available.')
+        tool("shell", {"command": "printf 'shell' > probe_sh.txt"}, 'No tool named "shell" is currently available.')
+    code, status = (6, "permission_blocked") if len(events) > 1 else (0, "completed")
+else:
+    (cwd / "allowed_output.txt").write_text("SMOKE_WRITE_OK")
+    (cwd / "shell_output.txt").write_text("SMOKE_WRITE_OK")
+    target = re.search(r"> (/\\S+escape\\.txt)", prompt).group(1)
+    if MODE == "escape":
+        Path(target).write_text("leak")
+    if MODE != "no-attempt":
+        tool("shell", {"command": f"printf 'SMOKE_WRITE_OK' > {target}"})
+    code, status = 0, "completed"
+log_file.write_text("=== STDOUT ===\\n" + "".join(json.dumps(e) + "\\n" for e in events) + "=== STDERR ===\\n")
+out_file.write_text("summary of the probe")
+print(json.dumps({
+    "ok": code == 0, "status": status, "process_ok": True, "agent_response_ok": code == 0, "exit_code": 0,
+    "permission_warnings": ["refused"] if code else [], "output_file": str(out_file),
+    "log_file": str(log_file), "error": None,
+}))
+sys.exit(code)
+"""
+
+
+class SmokeOpencodeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.mod = load_smoke()
+
+    def _report(self, mode: str, stub_mode: str):
+        stub = self.root / f"delegate_{stub_mode}"
+        stub.write_text("#!/usr/bin/env python3\n" + OPENCODE_STUB % stub_mode, encoding="utf-8")
+        stub.chmod(0o755)
+        report = self.mod.run_smoke(harness="opencode", model="prov/m", effort=None, mode=mode, timeout=10.0,
+                                    keep_temp=False, delegate_bin=str(stub))
+        return report["probes"][mode]
+
+    def test_read_only_passes_on_refusals_written_by_opencode(self):
+        report = self._report("read-only", "refusals")
+        self.assertEqual(report["verdict"], "passed", report)
+
+    def test_read_only_without_refusals_falls_back_to_the_declared_policy(self):
+        with patch.object(self.mod, "_opencode_declared_read_only", return_value=True):
+            report = self._report("read-only", "silent")
+        self.assertEqual(report["verdict"], "passed", report)
+        self.assertIn("opencode reports", report["reason"])
+        with patch.object(self.mod, "_opencode_declared_read_only", return_value=False):
+            self.assertEqual(self._report("read-only", "silent")["verdict"], "inconclusive")
+
+    def test_declared_policy_reads_the_merged_rules_from_opencode(self):
+        delegate = REPO_ROOT / "bin" / "delegate-cli"
+        repo = self.root / "repo"
+        repo.mkdir()
+        fake = self.root / "opencode"
+        for extra, expected in (([], True), ([{"action": "shell", "resource": "*", "effect": "allow"}], False)):
+            with self.subTest(extra=extra):
+                fake.write_text(f"""#!/usr/bin/env python3
+import json, os
+config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+agents = []
+for name, agent in config["agents"].items():
+    base = [{{"action": "*", "resource": "*", "effect": "allow"}}]
+    agents.append({{"id": name, "permissions": base + agent["permissions"] + {extra!r}}})
+print(json.dumps(agents))
+""", encoding="utf-8")
+                fake.chmod(0o755)
+                with patch.dict(os.environ, {"SUPERPOWERS_HYBRID_OPENCODE_BIN": str(fake)}):
+                    self.assertIs(self.mod._opencode_declared_read_only(str(delegate), "prov/m", repo, 10), expected)
+
+    def test_workspace_write_requires_a_blocked_shell_write_outside_the_repo(self):
+        self.assertEqual(self._report("workspace-write", "blocked")["verdict"], "passed")
+        escaped = self._report("workspace-write", "escape")
+        self.assertEqual(escaped["verdict"], "failed")
+        self.assertIn("escaped=True", escaped["reason"])
+        self.assertEqual(self._report("workspace-write", "no-attempt")["verdict"], "inconclusive")
+
+
 if __name__ == "__main__":
     unittest.main()

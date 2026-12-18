@@ -312,6 +312,8 @@ def account_identity(harness: str, env: Mapping[str, str]) -> str | None:
             parts = [tokens.get("account_id"), tokens.get("login_owner_id")]
     elif harness == "agy":
         parts = [_read_json(home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").get("id_token_email")]
+    # opencode has one account per provider and keeps only credentials, no account ID.
+    # Its limits are scoped to the provider instead.
     known = [part for part in parts if isinstance(part, str) and part]
     return "\0".join(known) or None
 
@@ -424,6 +426,9 @@ class CooldownStore:
             return False
         if entry["scope"] == "account":
             return True
+        if entry["scope"].startswith("provider:"):
+            provider = candidate["model"].partition("/")[0]
+            return _normalize(provider) == _normalize(entry["scope"].partition(":")[2])
         if entry.get("exact"):
             return _normalize(candidate["model"]) in entry["models"]
         return _contains_model(candidate["model"], entry["models"])
@@ -434,9 +439,10 @@ class CooldownStore:
         if scope.startswith("model:"):
             limited = _normalize(scope.partition(":")[2])
             # Codex names a limit, not a model ID, so only the exact model that failed is known.
-            exact = envelope["harness"] == "codex"
+            # opencode names the full provider/model ID, which also matches only itself.
+            exact = envelope["harness"] in ("codex", "opencode")
             models = [limited]
-            if exact:
+            if envelope["harness"] == "codex":
                 models += [_normalize(envelope[key]) for key in ("requested_model", "observed_model") if envelope[key]]
         entry = {
             "harness": envelope["harness"], "account": None, "scope": scope, "models": models, "exact": exact,
