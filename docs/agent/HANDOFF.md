@@ -1,37 +1,116 @@
 # Handoff
 
-Work: opencode as fourth harness, on branch `feat/opencode-support` (from `main` at
-`2768458`).
+Updated: 2026-12-24.
 
-- **Phase 0 (diagnosis):** done on 2026-12-18. Findings are in `LEARNINGS.md`
-  ("opencode"). The fake-server harness used for it is not in the repo.
-- **Decided:** `bwrap` around the whole worker in both modes (`DECISIONS.md`).
-- **Phase 1 (opencode as controller):** done. Skill link, `hybrid-reader` agent and its
-  installer link, skill and routing text, README. Offline tests pass. The global
-  install ran on 2026-12-18; the real opencode lists `hybrid-reader` with its rules.
-  A running `opencode serve --service` may need `opencode reload` to see new agents.
-- **Phase 2 (`--harness opencode` worker):** done. `bwrap` sandbox, generated agent,
-  event parser, effort as `#variant`, contract text. Offline tests pass, and the real
-  CLI passed against the fake server: success, refusal, writes, escape blocked by
-  `bwrap`, quota, rate limit, 5xx, timeout, effort.
-- **Phase 3 (quota):** mostly done with phase 2. Detection and fixtures from the real
-  CLI exist (`tests/fixtures/quota/opencode-*`). Missing: real provider errors other
-  than the OpenAI-compatible fake.
-- **Phase 4 (`delegate-chain`):** done. `provider:` and exact `model:` cooldowns for
-  opencode, offline tests, and a real `--dry-run` with opencode candidates.
-- **Phase 5 (smoke and docs):** done. `smoke_test.py --harness opencode` with offline
-  tests; the live smoke with a free model passed in both modes (`LEARNINGS.md`).
-- **End-to-end (2026-12-18):** passed with an opencode controller on a free model,
-  planning on Claude `haiku`, implementation on `haiku`, review on agy
-  `gemini-4-neon-low` (`LEARNINGS.md`). It found two problems: the Windows `codex`
-  binary cannot run from WSL, and Claude workers could not run commands with `$?`
-  (fixed). Gates 1, 2 and 3 held, including two real Gate 3 stops.
-- **Review fixes (2026-12-18):** private worker profile (no plugins or MCP from any
-  config; credentials and provider settings carried over; opencode dirs read-only),
-  final-step output validation, literal cooldown scopes covering every `#variant`,
-  XDG-aware installer, and sandbox-refusal evidence in the write smokes. Offline
-  suite passes; real-binary checks are listed in `LEARNINGS.md` and the PR notes.
-- **Next:** push and open the PR.
+## Current work
+
+SH-01, GitHub issue #2: isolate stable installation from development worktrees.
+
+- Branch: `feat/sh-01-stable-installation`.
+- Historical base: `4dc69821d238895e5cf1ccc024066618b6b6bb25`.
+- Approved implementation checkpoint:
+  `45257dd8328770b182bc946c645cb3c0382bdc4e`.
+- The implementation checkpoint is published on GitHub.
+- Main remains unchanged by SH-01.
+- OpenCode support was merged previously; all four harnesses remain supported.
+- This branch is development work, not an approved global installation.
+
+## Completed stages
+
+- A: committed, versioned release materialization and verification.
+- B: stable current pointer, six managed links and legacy migration.
+- C: installation state, upgrade, rollback, journal and explicit recovery.
+- D.1: Antigravity source and historical contract investigation.
+- D.2: approved synchronization architecture.
+- D.3: isolated Antigravity CLI 1.6.0 experiments, 9/9 accepted.
+
+Stage C technical assessment: 97/100.
+Last approved validation: 244 installer tests and 394 regression tests passed.
+These are historical results, not a fresh run at documentation publication.
+
+See `DECISIONS.md` for approved policy and `SH-01-ANTIGRAVITY.md`
+for experimental evidence, limitations and proposed implementation contracts.
+
+## Next steps
+
+D.4: offline implementation of Antigravity synchronization.
+
+The proposed subdivision is:
+
+1. Make default regression offline and bound administrative subprocesses.
+2. Inspect plugin identity and verify relevant installed content.
+3. Implement shared synchronization and the independent sync-agy command.
+4. Integrate with install, upgrade, rollback and uninstall.
+5. Review compatibility, cumulative changes and complexity.
+
+Additional D.4 decisions and this subdivision require human approval.
+No D.4 implementation has started.
+
+D.5: controlled real integration validation, separately authorized.
+E: consolidate and simplify implementation, tests and documentation.
+Final SH-01 acceptance, merge and global migration remain pending.
+
+## Important blockers and limitations
+
+- `tests/test_skill_validation.py` conditionally invokes real agy validation.
+  Do not run unrestricted full regression before addressing this or obtaining
+  explicit approval.
+- The historical Antigravity subprocess wrapper has no execution timeout.
+- Local journal recovery covers upgrade and rollback only.
+- Serial lifecycle operations are assumed; concurrent safety is not established.
+- No proven power-loss durability or whole-installation atomicity.
+- Real synchronization of the complete Hybrid plugin is not yet verified.
+- Stage C ended with 6,044 installer lines and 12,719 installer-test lines.
+  Complexity and maintainability require explicit review during D.4 and E.
+- Do not remove meaningful coverage merely to reduce line counts.
+
+## Resume on another machine
+
+Fetch the published feature branch and inspect its current HEAD.
+The documentation commit may be newer than the implementation checkpoint.
+
+Use a separate development worktree where practical. Do not install this
+development branch globally.
+
+Before dispatch:
+
+- Verify the intended branch, exact current base and worktree cleanliness.
+- Replace old dirty-worktree checkpoint gates with checks against the new
+  committed baseline.
+- Verify available native harness binaries, routing and sandbox capabilities.
+- Obtain approval for the selected model, effort, timeout and fallback policy.
+- Keep agent output and raw evidence outside the repository.
+- Do not launch paid validation or modify global installations without approval.
+
+The previous development gates expected uncommitted changes relative to
+4dc6982. They must not be reused unchanged after the checkpoint publication.
+
+## Private evidence
+
+Raw delegation logs, patches, experimental fixtures and incremental learning
+records are maintained outside the repository under:
+
+`superpowers-hybrid-runs/SH-01/`
+
+A private compressed backup was created at the implementation checkpoint,
+with a SHA-256 sidecar. Transfer both files privately to another machine.
+
+The backup includes the D.3 consolidation and original failed acceptance gates.
+Do not publish raw evidence, credentials or machine-specific configuration.
+
+Some evidence manifests contain absolute paths. Verify the original archive
+before adapting paths, and preserve original evidence unchanged.
+
+Sandbox acceptance was machine-specific. Revalidate isolation before any
+real external experiment on another machine.
+
+## Previous OpenCode integration
+
+The fourth-harness implementation was merged before SH-01.
+Historical implementation details and verified behavior remain in
+`DECISIONS.md` and `LEARNINGS.md`.
+
+The following outstanding limitations are retained from the earlier handoff.
 
 Technical debt and limitations (opencode):
 
@@ -66,5 +145,6 @@ Open points:
 - Native read-only relies on opencode's permission rules, and a project agent with the
   ID `hybrid-reader` would replace ours. The controller must check it at Gate 1.
 - The agy quota error text is still unverified (carried over).
-- The global links point into this checkout, so the installed skill and CLIs follow
-  whatever branch is checked out here (carried over).
+- The existing global installation still points into the original checkout.
+  SH-01 implements isolation in the development branch, but global migration
+  has not been authorized or performed.

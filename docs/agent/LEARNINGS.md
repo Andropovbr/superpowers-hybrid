@@ -209,3 +209,61 @@ repo).
   finish does not occur in 2.6.4 runs; it is still treated as `invalid_output`.
 - A disposable HOME under `/tmp` is invisible inside the worker, because `bwrap`
   mounts a private `/tmp`. Test homes must live elsewhere.
+
+## SH-01: stable installation and lifecycle dogfooding
+
+Verified through implementation checkpoint `45257dd`.
+
+- Resolving managed symlink targets during creation defeats stable
+  current indirection. Compare lexical targets for managed-link identity.
+- Materialized releases must be verified against committed content,
+  including file modes and inventory, rather than checkout state.
+- Distinguish absent, invalid and uninspectable filesystem artifacts.
+  Inspection failure is not evidence of absence.
+- Atomic replacement of one symlink does not make a multi-file lifecycle
+  operation atomic.
+- Exact state bytes and current targets support conservative recovery
+  classification without inferring ownership of unexpected artifacts.
+- Preserve recovery evidence when an operation cannot be completed safely.
+- Git-independent CLI tests strengthen evidence of checkout independence.
+- JSON success fields and process exit codes should share one conservative
+  decision.
+- Executable sentinels detect unintended PATH-resolved dependencies but
+  cannot establish complete subprocess isolation.
+- Git worktree metadata can reside outside the authorized worker directory.
+  OpenCode read-only investigations can therefore hit external_directory
+  refusals. Pre-extract historical evidence when necessary.
+- A technically useful response can still be operationally rejected.
+  Keep agent execution status separate from investigation acceptance.
+- Do not assume a delegate-chain first dispatch verifies a clean BASE.
+  The quota fallback guard is not a general pre-dispatch integrity gate.
+
+## SH-01: Antigravity investigation (2026-12-24)
+
+- Plugin name, version and list output do not establish content identity.
+- Historical skill validation conditionally invokes real agy when available.
+  Default regression is not yet guaranteed offline.
+- The historical agy subprocess wrapper lacks a timeout.
+- HOME and environment overrides alone do not establish filesystem,
+  credential or network isolation.
+- Namespace availability does not prove namespace creation. Verify effective
+  mounts, accessibility, capabilities, descriptors and IPv4/IPv6 isolation.
+- Bind mounts may include unexpected submounts. Covered mounts can remain
+  registered in mountinfo without being accessible.
+- In isolated CLI 1.6.0 experiments, plugin install copied the minimal
+  fixture and replaced same-name, same-version content directly.
+- Functional idempotence can include administrative timestamp changes.
+- Synthetic plugin data survived tested replacement and uninstall.
+- Malformed plugin.json was rejected without observed persistent changes.
+  This does not establish failure atomicity after replacement begins.
+- An empty plugin listing and absent installed content coincided with
+  imports:null after uninstall. Do not assume this is a universal schema.
+- Preserve original failed experimental gates when complementary evidence
+  resolves overly restrictive acceptance criteria.
+- Prefer observing external state over maintaining redundant state that
+  can become stale.
+
+Detailed scope, findings and limitations: `SH-01-ANTIGRAVITY.md`.
+
+Incremental dogfooding learning and residual records remain in private
+evidence. Their full consolidation and deduplication are deferred to E.

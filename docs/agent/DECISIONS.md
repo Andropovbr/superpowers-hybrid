@@ -163,3 +163,58 @@ Approved by the user on 2026-12-17 for the Claude and quota-fallback work.
 - The installer resolves opencode links and `--init-config` under `XDG_CONFIG_HOME`
   when it is absolute, else `~/.config`, the same rule the skill and `delegate-chain`
   use. An explicit `--home` ignores the caller's `XDG_*`, as it already did for agy.
+
+## SH-01: stable installation and lifecycle
+
+Approved and implemented through Stage C, checkpoint `45257dd`.
+
+- Materialize committed Git snapshots into versioned release directories
+  under the Hybrid data root. Respect absolute XDG_DATA_HOME; explicit
+  --home ignores inherited XDG settings.
+- Verify release inventory, file contents and modes. Never overwrite an
+  invalid existing release or install dirty checkout content.
+- Use a relative current symlink and six managed global links through it.
+  Preserve lexical indirection rather than resolving links to a release.
+- Migrate recognized legacy links only. Refuse unrelated or ambiguous paths.
+- Preserve user configuration and retained releases during uninstall.
+- Upgrade and rollback are explicit. Rollback uses installed releases
+  without requiring the development checkout or Git.
+- Keep state.json limited to schema version, active commit and previous commit.
+- Selecting the validated active release is a no-op.
+- Keep transaction.json recovery limited to upgrade and rollback.
+- After journal publication, stop and preserve evidence on failure rather
+  than attempting an automatic synchronous rollback.
+- Observe current and state independently, using exact recorded values.
+  A/A finalizes at A; B/A restores current to A and finalizes;
+  B/B finalizes at B; A/B blocks.
+- Unknown, foreign, missing or uninspectable artifacts block where required
+  by recovery policy. A journal is not permission to overwrite them.
+- Recovery never rewrites state or repairs unrelated links.
+- Dry-run and recovery classification do not mutate lifecycle artifacts.
+- Assume serial operator execution. Do not claim concurrent safety,
+  whole-installation atomicity or proven power-loss durability.
+- No new runtime dependencies or automatic release cleanup.
+
+## SH-01: approved Antigravity policy (D-01 through D-06)
+
+Approved before the D.3 isolated experiments.
+
+- D-01: synchronize Antigravity only after successful local lifecycle
+  completion. External failure preserves the completed local release and
+  is reported explicitly. No automatic local rollback.
+- D-02: preserve the local journal and state.json contracts. Recovery
+  remains local; do not claim global atomicity.
+- D-03: provide an independent sync-agy command. Validate the active
+  release, respect pending-journal guards, support dry-run and do not
+  modify local lifecycle artifacts.
+- D-04: distinguish verified synchronization, divergence, absence,
+  disabled state, unavailable executable, unverified identity, errors
+  and explicit skip. Exact result schema remains to be finalized.
+- D-05: default regression must be offline. Real Antigravity validation
+  requires explicit opt-in. Use test doubles and bounded subprocesses.
+- D-06: establish filesystem and network isolation before real experiments.
+  No personal plugin operations, model calls, paid validation, automatic
+  retries, fallback or direct manipulation of the real plugin store.
+
+D.3 experimental acceptance does not approve additional D.4 policies.
+See SH-01-ANTIGRAVITY.md for pending decisions and proposed contracts.
