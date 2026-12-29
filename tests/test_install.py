@@ -12978,5 +12978,780 @@ class AntigravitySubprocessTests(unittest.TestCase):
         self.assertNotEqual(agy.get("exit_code"), 0)
 
 
+class AntigravityInspectionTests(unittest.TestCase):
+    REQUIRED_FILES = ReleaseMaterializationTests.REQUIRED_FILES
+
+    def setUp(self):
+        self.mod = load_installer()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self._git("init", "-q")
+        self._git("config", "user.email", "worker@example.invalid")
+        self._git("config", "user.name", "Worker")
+        for rel, content in self.REQUIRED_FILES.items():
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            path.chmod(0o755 if rel.startswith("bin/") else 0o644)
+        self.sha1 = self._commit_all("initial")
+        installed = self.mod.install_all(
+            home=self.home, repo_root=self.repo, skip_agy_plugin=True
+        )
+        self.assertTrue(installed["ok"])
+        self.data_root = self.home / ".local" / "share" / "superpowers-hybrid"
+        self.release_dir = self.data_root / "releases" / self.sha1
+        self.manifest_path = self.data_root / "releases" / f"{self.sha1}.json"
+        self.manifest = self.mod.validate_release(
+            self.release_dir, self.manifest_path, expected_commit=self.sha1
+        )
+        self.home_resolved = self.home.resolve()
+        self.plugin_dir = (
+            self.home_resolved
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        self._copy_release_to(self.plugin_dir)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    def _commit_all(self, message):
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", message)
+        return self._git("rev-parse", "HEAD").strip()
+
+    def _copy_release_to(self, destination):
+        if destination.is_symlink() or destination.is_file():
+            destination.unlink()
+        elif destination.is_dir():
+            shutil.rmtree(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(self.release_dir, destination)
+
+    def _entry(self, **overrides):
+        entry = {
+            "name": "superpowers-hybrid",
+            "enabled": True,
+            "version": "0.1.0",
+            "source": "antigravity",
+            "path": str(self.plugin_dir),
+            "skills": ["superpowers-hybrid"],
+        }
+        entry.update(overrides)
+        return entry
+
+    def _status_stdout(
+        self,
+        stdout,
+        *,
+        explicit_home=True,
+        env=None,
+        calls=None,
+        agy_bin="/fake/agy",
+    ):
+        calls = [] if calls is None else calls
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+        kwargs = {
+            "repo_root": self.repo,
+            "env": env,
+            "agy_bin": agy_bin,
+            "skip_agy_plugin": False,
+            "home": self.home if explicit_home else None,
+        }
+        with patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+            result = self.mod.check_status(**kwargs)
+        return result, calls
+
+    def _status(self, entries=None, **kwargs):
+        if entries is None:
+            entries = [self._entry()]
+        stdout = json.dumps(entries)
+        return self._status_stdout(stdout, **kwargs)
+
+    def _assert_unverified(self, result, *, identity="unverified", content="unknown"):
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unverified")
+        self.assertEqual(semantic["identity"], identity)
+        self.assertEqual(semantic["content"], content)
+
+    def test_matching_enabled_plugin_is_synchronized(self):
+        result, calls = self._status()
+        self.assertEqual(
+            result["antigravity"],
+            {
+                "status": "synchronized",
+                "identity": "verified",
+                "content": "matching",
+                "enabled": True,
+            },
+        )
+        self.assertEqual(result["antigravity_plugins"]["status"], "ok")
+        self.assertEqual(len(calls), 1)
+
+    def test_modified_regular_file_is_out_of_sync(self):
+        (self.plugin_dir / "plugin.json").write_text("changed\n", encoding="utf-8")
+        result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "out_of_sync")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "different")
+        self.assertTrue(semantic["enabled"])
+        self.assertIn("modified content: plugin.json", semantic["diagnostics"])
+
+    def test_missing_regular_file_is_out_of_sync(self):
+        (self.plugin_dir / "plugin.json").unlink()
+        result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "out_of_sync")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "different")
+        self.assertIn("missing file: plugin.json", semantic["diagnostics"])
+
+    def test_additional_regular_file_is_out_of_sync(self):
+        (self.plugin_dir / "extra.txt").write_text("extra\n", encoding="utf-8")
+        result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "out_of_sync")
+        self.assertEqual(semantic["content"], "different")
+        self.assertIn("unexpected file: extra.txt", semantic["diagnostics"])
+
+    def test_unexpected_directory_layout_is_out_of_sync(self):
+        (self.plugin_dir / "unexpected-dir").mkdir()
+        result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "out_of_sync")
+        self.assertEqual(semantic["content"], "different")
+        self.assertIn(
+            "unexpected directory: unexpected-dir", semantic["diagnostics"]
+        )
+
+    def test_different_file_permissions_with_identical_content_match(self):
+        (self.plugin_dir / "plugin.json").chmod(0o600)
+        result, _ = self._status()
+        self.assertEqual(result["antigravity"]["status"], "synchronized")
+        self.assertEqual(result["antigravity"]["content"], "matching")
+
+    def test_disabled_plugin_with_matching_content_is_disabled(self):
+        result, _ = self._status([self._entry(enabled=False)])
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "disabled")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "matching")
+        self.assertFalse(semantic["enabled"])
+
+    def test_disabled_plugin_preserves_different_content_result(self):
+        (self.plugin_dir / "plugin.json").write_text("changed\n", encoding="utf-8")
+        result, _ = self._status([self._entry(enabled=False)])
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "disabled")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "different")
+        self.assertFalse(semantic["enabled"])
+
+    def test_disabled_plugin_preserves_unverified_content_result(self):
+        plugin_file = self.plugin_dir / "plugin.json"
+        plugin_file.unlink()
+        plugin_file.symlink_to(self.release_dir / "plugin.json")
+        result, _ = self._status([self._entry(enabled=False)])
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "disabled")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "unverified")
+        self.assertFalse(semantic["enabled"])
+
+    def test_empty_listing_and_confirmed_physical_absence_is_not_installed(self):
+        shutil.rmtree(self.home_resolved / ".gemini")
+        result, _ = self._status([])
+        self.assertEqual(
+            result["antigravity"],
+            {
+                "status": "not_installed",
+                "identity": "unknown",
+                "content": "unknown",
+                "enabled": None,
+            },
+        )
+
+    def test_empty_listing_with_residual_installed_directory_is_unverified(self):
+        result, _ = self._status([])
+        self._assert_unverified(result)
+        self.assertIn("residual", result["antigravity"]["diagnostics"][0])
+
+    def test_duplicate_matching_plugin_entries_are_unverified(self):
+        result, _ = self._status([self._entry(), self._entry()])
+        self._assert_unverified(result)
+        self.assertEqual(result["antigravity"]["enabled"], None)
+
+    def test_duplicate_json_object_keys_are_unverified(self):
+        raw = (
+            '[{"name": "superpowers-hybrid", "name": "other", '
+            '"enabled": true, "version": "0.1.0", "source": "antigravity", '
+            f'"path": {json.dumps(str(self.plugin_dir))}}}]'
+        )
+        result, _ = self._status_stdout(raw)
+        self._assert_unverified(result)
+        self.assertIn("Duplicate key", result["antigravity"]["diagnostics"][0])
+
+    def test_malformed_json_and_unexpected_top_level_structures_are_unverified(self):
+        cases = {
+            "malformed": "{",
+            "object": json.dumps({"plugins": []}),
+            "non-object entry": json.dumps(["entry"]),
+            "invalid constant": (
+                '[{"name": "superpowers-hybrid", "enabled": NaN}]'
+            ),
+        }
+        for label, raw in cases.items():
+            with self.subTest(case=label):
+                result, _ = self._status_stdout(raw)
+                self._assert_unverified(result)
+                self.assertEqual(result["antigravity"]["enabled"], None)
+
+    def test_unexpected_enabled_field_type_is_unverified(self):
+        for value in ("true", 1, None):
+            with self.subTest(enabled=value):
+                result, _ = self._status([self._entry(enabled=value)])
+                self._assert_unverified(result)
+                self.assertEqual(result["antigravity"]["enabled"], None)
+
+    def test_unknown_plugin_source_is_unverified(self):
+        result, _ = self._status([self._entry(source="other")])
+        self._assert_unverified(result)
+        self.assertTrue(result["antigravity"]["enabled"])
+
+    def test_unexpected_installed_path_is_unverified_without_inspecting_it(self):
+        alternate = self.root / "alternate" / "superpowers-hybrid"
+        self._copy_release_to(alternate)
+        result, _ = self._status([self._entry(path=str(alternate))])
+        self._assert_unverified(result)
+        self.assertEqual(result["antigravity"]["enabled"], True)
+        self.assertIn(
+            "trusted plugin location",
+            result["antigravity"]["diagnostics"][0],
+        )
+
+    def test_symlink_in_installed_path_component_prevents_following(self):
+        shutil.rmtree(self.home_resolved / ".gemini")
+        external_plugins = self.root / "external-plugins"
+        external_plugin = external_plugins / "superpowers-hybrid"
+        self._copy_release_to(external_plugin)
+        config_dir = self.home_resolved / ".gemini" / "config"
+        config_dir.mkdir(parents=True)
+        (config_dir / "plugins").symlink_to(external_plugins)
+        result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unverified")
+        self.assertEqual(semantic["identity"], "unverified")
+        self.assertEqual(semantic["content"], "unknown")
+        self.assertTrue(semantic["enabled"])
+        self.assertIn(
+            "symlink in installed path", semantic["diagnostics"][0]
+        )
+
+    def test_matching_entry_with_missing_installed_root_is_unverified(self):
+        shutil.rmtree(self.plugin_dir)
+        result, _ = self._status()
+        self._assert_unverified(result)
+        self.assertTrue(result["antigravity"]["enabled"])
+        self.assertIn("missing", result["antigravity"]["diagnostics"][0])
+
+    def test_matching_entry_with_missing_intermediate_path_is_unverified(self):
+        shutil.rmtree(self.home_resolved / ".gemini" / "config")
+        result, _ = self._status()
+        self._assert_unverified(result)
+        self.assertTrue(result["antigravity"]["enabled"])
+        self.assertIn("missing", result["antigravity"]["diagnostics"][0])
+
+    def test_installed_root_as_regular_file_is_unverified(self):
+        shutil.rmtree(self.plugin_dir)
+        self.plugin_dir.write_text("not a directory\n", encoding="utf-8")
+        result, _ = self._status()
+        self._assert_unverified(result)
+        self.assertTrue(result["antigravity"]["enabled"])
+        self.assertIn(
+            "not a directory", result["antigravity"]["diagnostics"][0]
+        )
+
+    def test_symlink_at_installed_root_is_unverified(self):
+        external = self.root / "external-installed-root"
+        self._copy_release_to(external)
+        shutil.rmtree(self.plugin_dir)
+        self.plugin_dir.symlink_to(external)
+        result, _ = self._status()
+        self._assert_unverified(result)
+        self.assertTrue(result["antigravity"]["enabled"])
+        self.assertIn(
+            "symlink in installed path", result["antigravity"]["diagnostics"][0]
+        )
+
+    def test_path_inspection_failure_is_unverified_without_content_scan(self):
+        target = self.plugin_dir
+        real_lstat = Path.lstat
+
+        def failing_lstat(path):
+            if path == target:
+                raise OSError("simulated installed path inspection failure")
+            return real_lstat(path)
+
+        with patch.object(Path, "lstat", failing_lstat):
+            result, _ = self._status()
+        self._assert_unverified(result)
+        self.assertTrue(result["antigravity"]["enabled"])
+        self.assertIn(
+            "simulated installed path inspection failure",
+            result["antigravity"]["diagnostics"][0],
+        )
+
+    def test_disabled_plugin_with_unsafe_physical_path_is_unverified(self):
+        shutil.rmtree(self.plugin_dir)
+        self.plugin_dir.write_text("not a directory\n", encoding="utf-8")
+        result, _ = self._status([self._entry(enabled=False)])
+        self._assert_unverified(result)
+        self.assertIs(result["antigravity"]["enabled"], False)
+
+    def test_invalid_local_release_with_unsafe_path_keeps_identity_unverified(self):
+        (self.release_dir / "plugin.json").write_text("corrupt\n", encoding="utf-8")
+        shutil.rmtree(self.plugin_dir)
+        self.plugin_dir.write_text("not a directory\n", encoding="utf-8")
+        result, _ = self._status()
+        self._assert_unverified(result)
+        self.assertTrue(result["antigravity"]["enabled"])
+        self.assertIn(
+            "not a directory", result["antigravity"]["diagnostics"][0]
+        )
+        self.assertFalse(result["release"]["valid"])
+
+    def test_pending_journal_with_unsafe_path_keeps_identity_unverified(self):
+        self._publish_pending_journal()
+        shutil.rmtree(self.plugin_dir)
+        self.plugin_dir.write_text("not a directory\n", encoding="utf-8")
+        result, _ = self._status()
+        self._assert_unverified(result)
+        self.assertTrue(result["antigravity"]["enabled"])
+        self.assertIn(
+            "not a directory", result["antigravity"]["diagnostics"][0]
+        )
+        self.assertEqual(result["transaction"]["status"], "valid")
+
+    def test_failed_identity_verification_skips_content_scan(self):
+        shutil.rmtree(self.plugin_dir)
+        real_scan = self.mod._scan_tree
+        scans = []
+
+        def tracking_scan(root, *, traversal_label):
+            scans.append((Path(root), traversal_label))
+            return real_scan(root, traversal_label=traversal_label)
+
+        with patch.object(self.mod, "_scan_tree", side_effect=tracking_scan):
+            result, _ = self._status()
+        self._assert_unverified(result)
+        self.assertFalse(
+            any(
+                label == "installed plugin directory"
+                for _, label in scans
+            )
+        )
+
+    def test_failed_identity_verification_does_not_load_comparison_manifest(self):
+        shutil.rmtree(self.plugin_dir)
+        self.plugin_dir.write_text("not a directory\n", encoding="utf-8")
+        real_load = self.mod._load_manifest
+        loaded = []
+
+        def tracking_load(path):
+            loaded.append(Path(path))
+            return real_load(path)
+
+        with patch.object(self.mod, "_load_manifest", side_effect=tracking_load):
+            result, _ = self._status()
+        self._assert_unverified(result)
+        self.assertEqual(loaded, [self.manifest_path])
+
+    def test_symlink_inside_installed_plugin_tree_is_unverified(self):
+        plugin_file = self.plugin_dir / "plugin.json"
+        plugin_file.unlink()
+        plugin_file.symlink_to(self.release_dir / "plugin.json")
+        result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unverified")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "unverified")
+        self.assertIn("invalid symlink: plugin.json", semantic["diagnostics"])
+
+    def test_unexpected_special_filesystem_entry_is_unverified(self):
+        os.mkfifo(self.plugin_dir / "special")
+        result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unverified")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "unverified")
+        self.assertIn(
+            "invalid non-regular file: special", semantic["diagnostics"]
+        )
+
+    def test_file_inspection_failure_is_unverified_not_different(self):
+        target = self.plugin_dir / "plugin.json"
+        real_sha = self.mod._sha256_file
+
+        def failing_sha(path):
+            if Path(path) == target:
+                raise OSError("simulated unreadable content")
+            return real_sha(path)
+
+        with patch.object(self.mod, "_sha256_file", side_effect=failing_sha):
+            result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unverified")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "unverified")
+        self.assertIn(
+            "simulated unreadable content", semantic["diagnostics"][0]
+        )
+
+    def test_directory_traversal_failure_is_unverified(self):
+        real_walk = os.walk
+
+        def failing_walk(path, topdown=True, onerror=None, followlinks=False):
+            if Path(path) == self.plugin_dir:
+                if onerror is not None:
+                    onerror(OSError("simulated traversal failure"))
+                return iter(())
+            return real_walk(
+                path, topdown=topdown, onerror=onerror, followlinks=followlinks
+            )
+
+        with patch("os.walk", side_effect=failing_walk):
+            result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unverified")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "unverified")
+        self.assertIn(
+            "simulated traversal failure", semantic["diagnostics"][0]
+        )
+
+    def test_ordinary_difference_with_inspection_error_prefers_unverified(self):
+        (self.plugin_dir / "plugin.json").write_text("changed\n", encoding="utf-8")
+        target = self.plugin_dir / "skills" / "superpowers-hybrid" / "SKILL.md"
+        real_sha = self.mod._sha256_file
+
+        def failing_sha(path):
+            if Path(path) == target:
+                raise OSError("simulated unreadable content")
+            return real_sha(path)
+
+        with patch.object(self.mod, "_sha256_file", side_effect=failing_sha):
+            result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unverified")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "unverified")
+        joined = "\n".join(semantic["diagnostics"])
+        self.assertIn("simulated unreadable content", joined)
+        self.assertIn("modified content: plugin.json", joined)
+
+    def test_invalid_active_local_release_makes_content_unverified(self):
+        (self.release_dir / "plugin.json").write_text("corrupt\n", encoding="utf-8")
+        result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unverified")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "unverified")
+        self.assertFalse(result["release"]["valid"])
+
+    def test_unavailable_active_local_release_makes_content_unverified(self):
+        (self.data_root / "current").unlink()
+        result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unverified")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "unverified")
+        self.assertFalse(result["release"]["valid"])
+
+    def _publish_pending_journal(self):
+        other = "1" * 40
+        before_bytes = (self.data_root / "state.json").read_bytes()
+        after_bytes = self.mod._serialize_state(
+            {
+                "schema_version": 1,
+                "active_commit": other,
+                "previous_commit": self.sha1,
+            },
+            self.data_root / "state.json",
+        )
+        journal_path = self.data_root / "transaction.json"
+        journal = self.mod._build_transaction_journal(
+            "upgrade",
+            f"releases/{self.sha1}",
+            before_bytes,
+            f"releases/{other}",
+            after_bytes,
+            path=journal_path,
+        )
+        self.mod._publish_transaction_journal(self.data_root, journal)
+        return journal_path
+
+    def test_pending_transaction_prevents_synchronized_claim(self):
+        journal_path = self._publish_pending_journal()
+        journal_bytes = journal_path.read_bytes()
+        before = snapshot_tree(self.home)
+        result, _ = self._status()
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unverified")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "unverified")
+        self.assertTrue(semantic["enabled"])
+        self.assertIn("transaction journal", semantic["diagnostics"][0])
+        self.assertEqual(result["transaction"]["status"], "valid")
+        self.assertEqual(journal_path.read_bytes(), journal_bytes)
+        self.assertEqual(snapshot_tree(self.home), before)
+
+        journal_path.write_text("{invalid", encoding="utf-8")
+        result, _ = self._status()
+        self.assertEqual(result["antigravity"]["status"], "unverified")
+        self.assertEqual(result["antigravity"]["content"], "unverified")
+        self.assertEqual(result["transaction"]["status"], "invalid")
+
+    def test_missing_antigravity_executable_is_unavailable(self):
+        with patch.object(self.mod.shutil, "which", return_value=None) as which, patch.object(
+            self.mod.subprocess,
+            "run",
+            side_effect=AssertionError("must not execute missing executable"),
+        ) as run:
+            result = self.mod.check_status(
+                home=self.home,
+                repo_root=self.repo,
+                agy_bin=None,
+                skip_agy_plugin=False,
+            )
+        which.assert_any_call("agy")
+        run.assert_not_called()
+        self.assertEqual(result["antigravity_plugins"]["status"], "skipped_missing_agy")
+        self.assertEqual(
+            result["antigravity_plugins"]["command"],
+            ["agy", "plugin", "list", "--json"],
+        )
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "unavailable")
+        self.assertEqual(semantic["identity"], "unknown")
+        self.assertEqual(semantic["content"], "unknown")
+        self.assertEqual(semantic["enabled"], None)
+
+    def test_administrative_nonzero_exit_is_error(self):
+        command = ["/fake/agy", "plugin", "list", "--json"]
+        with patch.object(
+            self.mod.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(command, 3, "", "err"),
+        ) as run:
+            result = self.mod.check_status(
+                home=self.home,
+                repo_root=self.repo,
+                agy_bin="/fake/agy",
+                skip_agy_plugin=False,
+            )
+        run.assert_called_once()
+        self.assertEqual(run.call_args[0][0], command)
+        self.assertEqual(result["antigravity_plugins"]["status"], "error")
+        self.assertEqual(result["antigravity_plugins"]["exit_code"], 3)
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "error")
+        self.assertEqual(semantic["identity"], "unknown")
+        self.assertEqual(semantic["content"], "unknown")
+        self.assertEqual(semantic["enabled"], None)
+
+    def test_administrative_timeout_is_error(self):
+        command = ["/fake/agy", "plugin", "list", "--json"]
+
+        def fake_run(argv, **kwargs):
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+            result = self.mod.check_status(
+                home=self.home,
+                repo_root=self.repo,
+                agy_bin="/fake/agy",
+                skip_agy_plugin=False,
+            )
+        self.assertEqual(result["antigravity_plugins"]["status"], "error")
+        self.assertTrue(result["antigravity_plugins"]["timed_out"])
+        self.assertEqual(result["antigravity"]["status"], "error")
+        self.assertEqual(result["antigravity"]["identity"], "unknown")
+        self.assertEqual(result["antigravity"]["content"], "unknown")
+        self.assertEqual(result["antigravity"]["enabled"], None)
+
+    def test_explicit_skip_flag_does_not_invoke_antigravity(self):
+        with patch.object(
+            self.mod.subprocess,
+            "run",
+            side_effect=AssertionError("skip flag must not invoke subprocess"),
+        ) as run:
+            result = self.mod.check_status(
+                home=self.home,
+                repo_root=self.repo,
+                agy_bin="/fake/agy",
+                skip_agy_plugin=True,
+            )
+        run.assert_not_called()
+        self.assertEqual(result["antigravity_plugins"], {"status": "skipped_by_flag"})
+        self.assertEqual(
+            result["antigravity"],
+            {
+                "status": "skipped_by_flag",
+                "identity": "unknown",
+                "content": "unknown",
+                "enabled": None,
+            },
+        )
+
+    def test_exactly_one_json_listing_subprocess_is_invoked(self):
+        calls = []
+        result, _ = self._status(calls=calls)
+        self.assertEqual(result["antigravity"]["status"], "synchronized")
+        self.assertEqual(len(calls), 1)
+        argv, kwargs = calls[0]
+        self.assertEqual(argv, ["/fake/agy", "plugin", "list", "--json"])
+        self.assertEqual(kwargs["timeout"], 30)
+        self.assertEqual(kwargs["env"]["HOME"], str(self.home_resolved))
+
+    def test_valid_status_loads_release_manifest_once(self):
+        real_load = self.mod._load_manifest
+        loaded = []
+
+        def tracking_load(path):
+            loaded.append(Path(path))
+            return real_load(path)
+
+        with patch.object(self.mod, "_load_manifest", side_effect=tracking_load):
+            result, _ = self._status()
+        self.assertEqual(result["antigravity"]["status"], "synchronized")
+        self.assertEqual(loaded, [self.manifest_path])
+
+    def test_check_status_does_not_mutate_external_inspection_state(self):
+        before_home = snapshot_tree(self.home)
+        before_repo = snapshot_tree(self.repo)
+        result, _ = self._status()
+        self.assertEqual(result["antigravity"]["status"], "synchronized")
+        self.assertEqual(snapshot_tree(self.home), before_home)
+        self.assertEqual(snapshot_tree(self.repo), before_repo)
+
+    def test_same_version_with_different_content_is_out_of_sync(self):
+        (self.plugin_dir / "plugin.json").write_text("changed\n", encoding="utf-8")
+        result, _ = self._status([self._entry(version="0.1.0")])
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "out_of_sync")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "different")
+
+    def test_version_difference_does_not_establish_foreign_identity(self):
+        result, _ = self._status([self._entry(version="0.0.1")])
+        semantic = result["antigravity"]
+        self.assertEqual(semantic["status"], "synchronized")
+        self.assertEqual(semantic["identity"], "verified")
+        self.assertEqual(semantic["content"], "matching")
+        (self.plugin_dir / "plugin.json").write_text("changed\n", encoding="utf-8")
+        result, _ = self._status([self._entry(version="0.0.1")])
+        self.assertEqual(result["antigravity"]["status"], "out_of_sync")
+        self.assertEqual(result["antigravity"]["identity"], "verified")
+
+    def test_external_administrative_and_persistent_data_are_excluded(self):
+        plugins_root = self.home_resolved / ".gemini" / "config" / "plugins"
+        (plugins_root / "import_manifest.json").write_text(
+            '{"imports": null}\n', encoding="utf-8"
+        )
+        other_plugin = plugins_root / "other-plugin"
+        other_plugin.mkdir()
+        (other_plugin / "data.txt").write_text("other\n", encoding="utf-8")
+        persistent = self.home_resolved / ".gemini" / "antigravity-cli"
+        persistent.mkdir(parents=True)
+        (persistent / "persistent.json").write_text("{}\n", encoding="utf-8")
+        unrelated = {
+            "name": "other-plugin",
+            "enabled": True,
+            "version": "2.0.0",
+            "source": "antigravity",
+            "path": str(other_plugin),
+            "skills": [],
+        }
+        result, _ = self._status([unrelated, self._entry()])
+        self.assertEqual(result["antigravity"]["status"], "synchronized")
+        self.assertEqual(result["antigravity"]["content"], "matching")
+
+    def test_explicit_home_and_environment_correspondence(self):
+        with patch.dict(
+            os.environ,
+            {
+                "HOME": "/original/home",
+                "GEMINI_HOME": str(self.root / "other-gemini"),
+                "XDG_CONFIG_HOME": str(self.root / "other-config"),
+                "XDG_DATA_HOME": str(self.root / "other-data"),
+                "PATH": os.environ.get("PATH", ""),
+            },
+            clear=True,
+        ):
+            result, calls = self._status()
+        self.assertEqual(result["antigravity"]["status"], "synchronized")
+        self.assertEqual(len(calls), 1)
+        subprocess_env = calls[0][1]["env"]
+        self.assertEqual(subprocess_env["HOME"], str(self.home_resolved))
+        self.assertNotIn("GEMINI_HOME", subprocess_env)
+        self.assertFalse(any(key.startswith("XDG_") for key in subprocess_env))
+
+        with patch.dict(
+            os.environ,
+            {"HOME": str(self.home_resolved), "PATH": os.environ.get("PATH", "")},
+            clear=True,
+        ):
+            result, calls = self._status(explicit_home=False)
+        self.assertEqual(result["antigravity"]["status"], "synchronized")
+        self.assertEqual(calls[0][1]["env"], None)
+
+        with patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home_resolved),
+                "GEMINI_HOME": str(self.root / "override-gemini"),
+                "PATH": os.environ.get("PATH", ""),
+            },
+            clear=True,
+        ):
+            result, _ = self._status(explicit_home=False)
+        self._assert_unverified(result)
+        self.assertIn("GEMINI_HOME", result["antigravity"]["diagnostics"][0])
+
+    def test_strict_local_permission_validation_is_preserved(self):
+        (self.plugin_dir / "plugin.json").chmod(0o600)
+        result, _ = self._status()
+        self.assertEqual(result["antigravity"]["status"], "synchronized")
+
+        (self.release_dir / "plugin.json").chmod(0o600)
+        with self.assertRaises(self.mod.ReleaseInvalidError) as ctx:
+            self.mod.validate_release(
+                self.release_dir, self.manifest_path, expected_commit=self.sha1
+            )
+        self.assertIn("modified mode: plugin.json", str(ctx.exception))
+        result, _ = self._status()
+        self.assertEqual(result["antigravity"]["status"], "unverified")
+        self.assertEqual(result["antigravity"]["content"], "unverified")
+
+
 if __name__ == "__main__":
     unittest.main()

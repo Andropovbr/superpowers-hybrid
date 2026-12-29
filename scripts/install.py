@@ -74,6 +74,7 @@ LOWER_COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MODE_RE = re.compile(r"^(?:0644|0755)$")
 AGY_COMMAND_TIMEOUT_SECONDS = 30
+ANTIGRAVITY_PLUGIN_PATH_PARTS = (".gemini", "config", "plugins", PLUGIN_NAME)
 
 
 class ReleaseError(RuntimeError):
@@ -479,6 +480,96 @@ def _load_manifest(manifest_path: Path) -> dict:
     return data
 
 
+def _scan_tree(root: Path, *, traversal_label: str) -> dict:
+    """Inspect a directory tree without following symlinks or reading unsafe entries."""
+    actual_files: dict[str, tuple[int, str]] = {}
+    actual_dirs: set[str] = set()
+    invalid_entries: list[str] = []
+    inspection_errors: list[str] = []
+
+    def walk_error(exc: OSError) -> None:
+        raise ReleaseInspectionError(
+            f"Cannot traverse {traversal_label} {root}: {exc}"
+        ) from exc
+
+    for walk_root, dirnames, filenames in os.walk(
+        root, topdown=True, followlinks=False, onerror=walk_error
+    ):
+        root_path = Path(walk_root)
+        kept_dirs = []
+        for name in dirnames:
+            path = root_path / name
+            rel = path.relative_to(root).as_posix()
+            try:
+                st = path.lstat()
+            except OSError as exc:
+                inspection_errors.append(f"cannot inspect directory {rel}: {exc}")
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                invalid_entries.append(f"invalid symlink: {rel}")
+            elif not stat.S_ISDIR(st.st_mode):
+                invalid_entries.append(f"invalid non-directory: {rel}")
+            else:
+                actual_dirs.add(rel)
+                kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in filenames:
+            path = root_path / name
+            rel = path.relative_to(root).as_posix()
+            try:
+                st = path.lstat()
+            except OSError as exc:
+                inspection_errors.append(f"cannot inspect file {rel}: {exc}")
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                invalid_entries.append(f"invalid symlink: {rel}")
+            elif not stat.S_ISREG(st.st_mode):
+                invalid_entries.append(f"invalid non-regular file: {rel}")
+            else:
+                try:
+                    digest = _sha256_file(path)
+                except OSError as exc:
+                    inspection_errors.append(f"unreadable file: {rel}: {exc}")
+                    continue
+                actual_files[rel] = (stat.S_IMODE(st.st_mode), digest)
+    return {
+        "files": actual_files,
+        "directories": actual_dirs,
+        "invalid_entries": invalid_entries,
+        "inspection_errors": inspection_errors,
+    }
+
+
+def _manifest_tree_differences(
+    expected_files: dict, scan: dict, *, check_modes: bool
+) -> list[str]:
+    """Compare a scanned tree against manifest file entries."""
+    expected_dirs: set[str] = set()
+    for rel in expected_files:
+        parts = rel.split("/")[:-1]
+        for index in range(1, len(parts) + 1):
+            expected_dirs.add("/".join(parts[:index]))
+    actual_files = scan["files"]
+    actual_dirs = scan["directories"]
+    errors: list[str] = []
+    for rel, entry in expected_files.items():
+        if rel not in actual_files:
+            errors.append(f"missing file: {rel}")
+            continue
+        mode, digest = actual_files[rel]
+        if check_modes and f"{mode:04o}" != entry["mode"]:
+            errors.append(f"modified mode: {rel}")
+        if digest != entry["sha256"]:
+            errors.append(f"modified content: {rel}")
+    for rel in actual_files:
+        if rel not in expected_files:
+            errors.append(f"unexpected file: {rel}")
+    for rel in actual_dirs:
+        if rel not in expected_dirs:
+            errors.append(f"unexpected directory: {rel}")
+    return errors
+
+
 def validate_release(
     release_dir: Path,
     manifest_path: Path,
@@ -505,83 +596,15 @@ def validate_release(
     if stat.S_ISLNK(dir_stat.st_mode) or not stat.S_ISDIR(dir_stat.st_mode):
         raise ReleaseInvalidError(f"Release path is not a directory: {release_dir}")
 
-    expected_files = manifest["files"]
-    expected_dirs: set[str] = set()
-    for rel in expected_files:
-        parts = rel.split("/")[:-1]
-        for index in range(1, len(parts) + 1):
-            expected_dirs.add("/".join(parts[:index]))
-
-    actual_files: dict[str, tuple[int, str]] = {}
-    actual_dirs: set[str] = set()
-    errors: list[str] = []
-    inspection_errors: list[str] = []
-
-    def walk_error(exc: OSError) -> None:
-        raise ReleaseInspectionError(
-            f"Cannot traverse release directory {release_dir}: {exc}"
-        ) from exc
-
-    for root, dirnames, filenames in os.walk(
-        release_dir, topdown=True, followlinks=False, onerror=walk_error
-    ):
-        root_path = Path(root)
-        kept_dirs = []
-        for name in dirnames:
-            path = root_path / name
-            rel = path.relative_to(release_dir).as_posix()
-            try:
-                st = path.lstat()
-            except OSError as exc:
-                inspection_errors.append(f"cannot inspect directory {rel}: {exc}")
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                errors.append(f"invalid symlink: {rel}")
-            elif not stat.S_ISDIR(st.st_mode):
-                errors.append(f"invalid non-directory: {rel}")
-            else:
-                actual_dirs.add(rel)
-                kept_dirs.append(name)
-        dirnames[:] = kept_dirs
-        for name in filenames:
-            path = root_path / name
-            rel = path.relative_to(release_dir).as_posix()
-            try:
-                st = path.lstat()
-            except OSError as exc:
-                inspection_errors.append(f"cannot inspect file {rel}: {exc}")
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                errors.append(f"invalid symlink: {rel}")
-            elif not stat.S_ISREG(st.st_mode):
-                errors.append(f"invalid non-regular file: {rel}")
-            else:
-                try:
-                    digest = _sha256_file(path)
-                except OSError as exc:
-                    inspection_errors.append(f"unreadable file: {rel}: {exc}")
-                    continue
-                actual_files[rel] = (stat.S_IMODE(st.st_mode), digest)
-
-    for rel, entry in expected_files.items():
-        if rel not in actual_files:
-            errors.append(f"missing file: {rel}")
-            continue
-        mode, digest = actual_files[rel]
-        if f"{mode:04o}" != entry["mode"]:
-            errors.append(f"modified mode: {rel}")
-        if digest != entry["sha256"]:
-            errors.append(f"modified content: {rel}")
-    for rel in actual_files:
-        if rel not in expected_files:
-            errors.append(f"unexpected file: {rel}")
-    for rel in actual_dirs:
-        if rel not in expected_dirs:
-            errors.append(f"unexpected directory: {rel}")
-    if inspection_errors:
+    scan = _scan_tree(release_dir, traversal_label="release directory")
+    errors = list(scan["invalid_entries"])
+    errors.extend(
+        _manifest_tree_differences(manifest["files"], scan, check_modes=True)
+    )
+    if scan["inspection_errors"]:
         raise ReleaseInspectionError(
             f"Cannot inspect release {release_dir}: "
-            + "; ".join(inspection_errors + errors)
+            + "; ".join(scan["inspection_errors"] + errors)
         )
     if errors:
         raise ReleaseInvalidError(f"Invalid release {release_dir}: " + "; ".join(errors))
@@ -3812,7 +3835,7 @@ def _restore_removed_current(current_path: Path, original_target: str) -> dict:
     )
 
 
-def _status_stable_release(data_root: Path) -> tuple[dict, dict]:
+def _status_stable_release(data_root: Path) -> tuple[dict, dict, dict | None]:
     current_path = _current_path(data_root)
     current_info = {
         "path": str(current_path),
@@ -3830,23 +3853,23 @@ def _status_stable_release(data_root: Path) -> tuple[dict, dict]:
     classified = _classify_current_pointer(current_path)
     kind = classified["kind"]
     if kind == "absent":
-        return current_info, release_info
+        return current_info, release_info, None
     if kind == "inspection_error":
         current_info["status"] = "inspection_error"
         current_info["error"] = classified["error"]
         release_info["status"] = "unknown"
         release_info["error"] = classified["error"]
-        return current_info, release_info
+        return current_info, release_info, None
     if kind == "non_symlink":
         current_info["status"] = "non_symlink_exists"
         release_info["status"] = "unavailable"
-        return current_info, release_info
+        return current_info, release_info, None
     raw = classified["raw_target"]
     current_info["target"] = raw
     if kind == "foreign_symlink":
         current_info["status"] = "foreign_symlink"
         release_info["status"] = "foreign_current"
-        return current_info, release_info
+        return current_info, release_info, None
     current_info["owned"] = True
     commit = classified["commit"]
     release_dir, manifest_path = release_paths(data_root, commit)
@@ -3865,22 +3888,24 @@ def _status_stable_release(data_root: Path) -> tuple[dict, dict]:
         current_info["error"] = str(exc)
         release_info["status"] = "unknown"
         release_info["error"] = str(exc)
-        return current_info, release_info
+        return current_info, release_info, None
     if not release_exists and not manifest_exists:
         current_info["status"] = "broken_symlink"
         release_info["status"] = "missing"
-        return current_info, release_info
+        return current_info, release_info, None
     try:
-        validate_release(release_dir, manifest_path, expected_commit=commit)
+        manifest = validate_release(
+            release_dir, manifest_path, expected_commit=commit
+        )
     except ReleaseError as exc:
         current_info["status"] = "invalid_release"
         release_info["status"] = "invalid"
         release_info["error"] = str(exc)
-        return current_info, release_info
+        return current_info, release_info, None
     current_info["status"] = "installed"
     release_info["status"] = "valid"
     release_info["valid"] = True
-    return current_info, release_info
+    return current_info, release_info, manifest
 
 
 def _inspect_managed_link(link_path: Path, spec: dict) -> dict:
@@ -3975,6 +4000,278 @@ def _run_agy(agy_bin: str | None, args: list[str], *, dry_run: bool, home: Path 
         "stdout": proc.stdout.strip(),
         "stderr": proc.stderr.strip(),
     }
+
+
+def _antigravity_trusted_home(
+    home: Path | None, env: Mapping[str, str] | None
+) -> tuple[Path | None, str | None]:
+    """Resolve the HOME that the Antigravity subprocess and inspection both use."""
+    if home is not None:
+        try:
+            resolved = Path(home).resolve()
+        except (OSError, RuntimeError) as exc:
+            return None, f"Cannot resolve explicit HOME for Antigravity inspection: {exc}"
+        if not resolved.is_absolute():
+            return None, "Explicit HOME for Antigravity inspection is not absolute"
+        return resolved, None
+    raw_home = os.environ.get("HOME")
+    if not raw_home:
+        return None, "HOME is not set for Antigravity subprocess and inspection"
+    if env is not None and "HOME" in env and env["HOME"] != raw_home:
+        return None, "HOME environment differs from the Antigravity subprocess HOME"
+    home_path = Path(raw_home)
+    if not home_path.is_absolute():
+        return None, "HOME is not absolute for Antigravity subprocess and inspection"
+    if ".." in home_path.parts or "." in home_path.parts:
+        return None, "HOME is not normalized for Antigravity subprocess and inspection"
+    if os.environ.get("GEMINI_HOME") or (
+        env is not None and env.get("GEMINI_HOME")
+    ):
+        return None, "GEMINI_HOME override prevents trusted Antigravity path inspection"
+    return home_path, None
+
+
+def _inspect_trusted_plugin_path(trusted_home: Path) -> dict:
+    """Inspect the trusted plugin path below HOME without following symlinks."""
+    target = trusted_home.joinpath(*ANTIGRAVITY_PLUGIN_PATH_PARTS)
+    current = trusted_home
+    for index, part in enumerate(ANTIGRAVITY_PLUGIN_PATH_PARTS):
+        current = current / part
+        try:
+            st = current.lstat()
+        except FileNotFoundError:
+            return {"state": "absent", "path": target, "diagnostics": []}
+        except OSError as exc:
+            return {
+                "state": "inspection_error",
+                "path": target,
+                "diagnostics": [f"cannot inspect installed path {current}: {exc}"],
+            }
+        if stat.S_ISLNK(st.st_mode):
+            return {
+                "state": "unsafe",
+                "path": target,
+                "diagnostics": [
+                    f"unexpected symlink in installed path: {current}"
+                ],
+            }
+        is_last = index == len(ANTIGRAVITY_PLUGIN_PATH_PARTS) - 1
+        if not is_last and not stat.S_ISDIR(st.st_mode):
+            return {
+                "state": "unsafe",
+                "path": target,
+                "diagnostics": [
+                    f"unexpected non-directory in installed path: {current}"
+                ],
+            }
+        if is_last and not stat.S_ISDIR(st.st_mode):
+            return {
+                "state": "unsafe",
+                "path": target,
+                "diagnostics": [
+                    f"installed plugin path is not a directory: {current}"
+                ],
+            }
+    return {"state": "present", "path": target, "diagnostics": []}
+
+
+def _parse_antigravity_listing(stdout: str) -> tuple[list | None, str | None]:
+    """Parse a plugin listing JSON array, rejecting duplicate object keys."""
+    def no_duplicate_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate key in plugin listing: {key!r}")
+            result[key] = value
+        return result
+
+    def reject_constant(token):
+        raise ValueError(f"Invalid JSON constant in plugin listing: {token}")
+
+    try:
+        data = json.loads(
+            stdout,
+            object_pairs_hook=no_duplicate_keys,
+            parse_constant=reject_constant,
+        )
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        return None, f"Invalid plugin listing JSON: {exc}"
+    if not isinstance(data, list):
+        return None, "Plugin listing must be a JSON array"
+    for entry in data:
+        if not isinstance(entry, dict):
+            return None, "Plugin listing entries must be JSON objects"
+    return data, None
+
+
+def _antigravity_content_status(
+    *,
+    release_info: dict,
+    transaction_info: dict,
+    manifest: dict | None,
+    path_info: dict,
+) -> tuple[str, list[str]]:
+    """Compare the verified installed plugin tree with the active release manifest."""
+    if transaction_info.get("status") != "absent":
+        return "unverified", [
+            "local transaction journal prevents establishing an authoritative release"
+        ]
+    if not release_info.get("valid"):
+        return "unverified", [
+            f"active local release is not valid: {release_info.get('status')}"
+        ]
+    if manifest is None:
+        return "unverified", ["active local release manifest is unavailable"]
+    if manifest.get("commit") != release_info.get("commit"):
+        return "unverified", ["active local release manifest commit does not match"]
+    if path_info.get("state") != "present":
+        return "unverified", path_info.get("diagnostics") or [
+            "installed plugin path is not present"
+        ]
+    try:
+        scan = _scan_tree(
+            path_info["path"], traversal_label="installed plugin directory"
+        )
+    except ReleaseError as exc:
+        return "unverified", [str(exc)]
+    differences = _manifest_tree_differences(
+        manifest["files"], scan, check_modes=False
+    )
+    problems = scan["invalid_entries"] + scan["inspection_errors"]
+    if problems:
+        return "unverified", problems + differences
+    if differences:
+        return "different", differences
+    return "matching", []
+
+
+def _antigravity_semantic_result(
+    agy_list: dict,
+    *,
+    home: Path | None,
+    env: Mapping[str, str] | None,
+    release_info: dict,
+    transaction_info: dict,
+    manifest: dict | None,
+) -> dict:
+    """Classify administrative identity, content equivalence and enabled state."""
+    def semantic(
+        status: str,
+        identity: str,
+        content: str,
+        enabled: bool | None,
+        diagnostics: list[str] | None = None,
+    ) -> dict:
+        result = {
+            "status": status,
+            "identity": identity,
+            "content": content,
+            "enabled": enabled,
+        }
+        if diagnostics:
+            result["diagnostics"] = diagnostics
+        return result
+
+    raw_status = agy_list.get("status")
+    if raw_status == "skipped_missing_agy":
+        return semantic(
+            "unavailable", "unknown", "unknown", None,
+            ["Antigravity executable is not available"],
+        )
+    if raw_status != "ok":
+        return semantic(
+            "error", "unknown", "unknown", None,
+            ["Antigravity plugin listing failed"],
+        )
+    entries, parse_error = _parse_antigravity_listing(
+        agy_list.get("stdout", "")
+    )
+    if parse_error is not None:
+        return semantic(
+            "unverified", "unverified", "unknown", None, [parse_error]
+        )
+    trusted_home, home_error = _antigravity_trusted_home(home, env)
+    if trusted_home is None:
+        return semantic(
+            "unverified", "unverified", "unknown", None, [home_error]
+        )
+    trusted_root = trusted_home.joinpath(*ANTIGRAVITY_PLUGIN_PATH_PARTS)
+    for entry in entries:
+        if not isinstance(entry.get("name"), str):
+            return semantic(
+                "unverified", "unverified", "unknown", None,
+                ["Plugin listing entry name is not a string"],
+            )
+    matches = [entry for entry in entries if entry["name"] == PLUGIN_NAME]
+    if len(matches) > 1:
+        return semantic(
+            "unverified", "unverified", "unknown", None,
+            ["Plugin listing contains duplicate matching entries"],
+        )
+    if not matches:
+        path_info = _inspect_trusted_plugin_path(trusted_home)
+        if path_info["state"] == "absent":
+            return semantic("not_installed", "unknown", "unknown", None)
+        diagnostics = path_info["diagnostics"] or [
+            f"residual installed plugin path exists: {path_info['path']}"
+        ]
+        return semantic(
+            "unverified", "unverified", "unknown", None, diagnostics
+        )
+    entry = matches[0]
+    enabled = entry.get("enabled")
+    enabled_valid = type(enabled) is bool
+    problems: list[str] = []
+    if entry.get("source") != "antigravity":
+        problems.append("plugin source is not antigravity")
+    path = entry.get("path")
+    if not (isinstance(path, str) and path == str(trusted_root)):
+        problems.append(
+            "installed path does not match the trusted plugin location"
+        )
+    if not enabled_valid:
+        problems.append("plugin enabled field is not a boolean")
+    version = entry.get("version")
+    if not (isinstance(version, str) and version.strip()):
+        problems.append("plugin version is not a valid string")
+    if problems:
+        return semantic(
+            "unverified",
+            "unverified",
+            "unknown",
+            enabled if enabled_valid else None,
+            problems,
+        )
+    path_info = _inspect_trusted_plugin_path(trusted_home)
+    if path_info["state"] != "present":
+        if path_info["state"] == "absent":
+            diagnostics = [
+                f"listed plugin installed directory is missing: {path_info['path']}"
+            ]
+        else:
+            diagnostics = path_info["diagnostics"] or [
+                f"cannot establish installed plugin path: {path_info['path']}"
+            ]
+        return semantic(
+            "unverified", "unverified", "unknown", enabled, diagnostics
+        )
+    content, content_diagnostics = _antigravity_content_status(
+        release_info=release_info,
+        transaction_info=transaction_info,
+        manifest=manifest,
+        path_info=path_info,
+    )
+    if not enabled:
+        status = "disabled"
+    elif content == "matching":
+        status = "synchronized"
+    elif content == "different":
+        status = "out_of_sync"
+    else:
+        status = "unverified"
+    return semantic(
+        status, "verified", content, enabled, content_diagnostics
+    )
 
 
 def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
@@ -5877,7 +6174,7 @@ def check_status(
         data_root=data_root,
         repo_root=Path(repo_root),
     )
-    current_info, release_info = _status_stable_release(data_root)
+    current_info, release_info, manifest = _status_stable_release(data_root)
     state_info = _status_state(data_root, current_info, release_info)
     result: dict = {}
     for spec in specs:
@@ -5888,20 +6185,36 @@ def check_status(
         "path": str(config_file),
         "exists": config_file.is_file(),
     }
+    transaction_info = _transaction_status(data_root)
     if skip_agy_plugin:
         agy_list = {"status": "skipped_by_flag"}
+        antigravity = {
+            "status": "skipped_by_flag",
+            "identity": "unknown",
+            "content": "unknown",
+            "enabled": None,
+        }
     else:
         agy_list = _run_agy(
             agy_bin,
-            ["plugin", "list"],
+            ["plugin", "list", "--json"],
             dry_run=False,
             home=home_dir if home is not None else None,
         )
+        antigravity = _antigravity_semantic_result(
+            agy_list,
+            home=home,
+            env=env,
+            release_info=release_info,
+            transaction_info=transaction_info,
+            manifest=manifest,
+        )
     result["antigravity_plugins"] = agy_list
+    result["antigravity"] = antigravity
     result["current"] = current_info
     result["state"] = state_info
     result["release"] = release_info
-    result["transaction"] = _transaction_status(data_root)
+    result["transaction"] = transaction_info
     result["recovery"] = classify_recovery(
         home=home,
         bin_dir=bin_dir,
