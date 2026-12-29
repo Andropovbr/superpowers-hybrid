@@ -12715,5 +12715,268 @@ class ReleaseMaterializationTests(unittest.TestCase):
         self.assertEqual(unrelated.read_text(encoding="utf-8"), "keep\n")
 
 
+class AntigravitySubprocessTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_installer()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_run_agy_success_preserves_command_and_bounds_timeout(self):
+        command = ["/fake/agy", "plugin", "list", "--json"]
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(
+                argv, 0, "  stdout text \n", " stderr text\n"
+            )
+
+        with patch.object(self.mod.subprocess, "run", side_effect=fake_run) as run:
+            result = self.mod._run_agy(
+                "/fake/agy",
+                ["plugin", "list", "--json"],
+                dry_run=False,
+                home=None,
+            )
+
+        self.assertEqual(self.mod.AGY_COMMAND_TIMEOUT_SECONDS, 30)
+        self.assertEqual(
+            result,
+            {
+                "status": "ok",
+                "exit_code": 0,
+                "command": command,
+                "stdout": "stdout text",
+                "stderr": "stderr text",
+            },
+        )
+        self.assertEqual(len(calls), 1)
+        argv, kwargs = calls[0]
+        self.assertEqual(argv, command)
+        self.assertEqual(
+            kwargs,
+            {
+                "env": None,
+                "capture_output": True,
+                "text": True,
+                "check": False,
+                "timeout": 30,
+            },
+        )
+        run.assert_called_once()
+
+    def test_run_agy_preserves_argument_order_home_and_environment_sanitization(self):
+        home = self.root / "nested" / ".." / "home"
+        captured = {}
+
+        def fake_run(argv, **kwargs):
+            captured["argv"] = argv
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        env = {
+            "HOME": "/original/home",
+            "XDG_CONFIG_HOME": "/xdg/config",
+            "XDG_DATA_HOME": "/xdg/data",
+            "XDG_CACHE_HOME": "/xdg/cache",
+            "GEMINI_HOME": "/gemini/home",
+            "KEEP_ME": "kept",
+            "PATH": "/usr/bin",
+        }
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            self.mod.subprocess, "run", side_effect=fake_run
+        ):
+            result = self.mod._run_agy(
+                "/fake/agy",
+                ["plugin", "install", str(self.root), "--force"],
+                dry_run=False,
+                home=home,
+            )
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(
+            captured["argv"],
+            ["/fake/agy", "plugin", "install", str(self.root), "--force"],
+        )
+        self.assertEqual(
+            captured["kwargs"]["env"],
+            {"HOME": str(home.resolve()), "KEEP_ME": "kept", "PATH": "/usr/bin"},
+        )
+
+    def test_run_agy_nonzero_exit_is_error(self):
+        command = ["/fake/agy", "plugin", "list"]
+        with patch.object(
+            self.mod.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                command, 3, "out\n", "err\n"
+            ),
+        ) as run:
+            result = self.mod._run_agy(
+                "/fake/agy", ["plugin", "list"], dry_run=False, home=None
+            )
+
+        run.assert_called_once()
+        self.assertEqual(
+            result,
+            {
+                "status": "error",
+                "exit_code": 3,
+                "command": command,
+                "stdout": "out",
+                "stderr": "err",
+            },
+        )
+
+    def test_run_agy_missing_executable_returns_skipped_without_subprocess(self):
+        with patch.object(self.mod.shutil, "which", return_value=None) as which, patch.object(
+            self.mod.subprocess, "run", side_effect=AssertionError("must not run")
+        ) as run:
+            result = self.mod._run_agy(
+                None, ["plugin", "list"], dry_run=False, home=self.home
+            )
+
+        which.assert_called_once_with("agy")
+        run.assert_not_called()
+        self.assertEqual(
+            result,
+            {"status": "skipped_missing_agy", "command": ["agy", "plugin", "list"]},
+        )
+
+    def test_run_agy_os_error_is_structured_error(self):
+        command = ["/fake/agy", "plugin", "list"]
+        with patch.object(
+            self.mod.subprocess,
+            "run",
+            side_effect=OSError("cannot execute"),
+        ) as run:
+            result = self.mod._run_agy(
+                "/fake/agy", ["plugin", "list"], dry_run=False, home=None
+            )
+
+        run.assert_called_once()
+        self.assertEqual(
+            result,
+            {"status": "error", "command": command, "stderr": "cannot execute"},
+        )
+
+    def test_run_agy_dry_run_does_not_execute_subprocess(self):
+        with patch.object(
+            self.mod.subprocess,
+            "run",
+            side_effect=AssertionError("dry-run must not execute"),
+        ) as run:
+            result = self.mod._run_agy(
+                "/fake/agy",
+                ["plugin", "install", "source"],
+                dry_run=True,
+                home=self.home,
+            )
+
+        run.assert_not_called()
+        self.assertEqual(
+            result,
+            {
+                "status": "dry_run",
+                "command": ["/fake/agy", "plugin", "install", "source"],
+            },
+        )
+
+    def test_run_agy_timeout_without_partial_output_is_structured_failure(self):
+        command = ["/fake/agy", "plugin", "list"]
+
+        def fake_run(argv, **kwargs):
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch.object(
+            self.mod.subprocess, "run", side_effect=fake_run
+        ) as run:
+            result = self.mod._run_agy(
+                "/fake/agy", ["plugin", "list"], dry_run=False, home=None
+            )
+
+        run.assert_called_once()
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["timeout_seconds"], 30)
+        self.assertEqual(result["command"], command)
+        self.assertIn("timed out after 30 seconds", result["error"])
+        self.assertEqual(result["stdout"], "")
+        self.assertEqual(result["stderr"], "")
+        self.assertNotEqual(result.get("exit_code"), 0)
+
+    def test_run_agy_timeout_preserves_partial_bytes_output(self):
+        command = ["/fake/agy", "plugin", "list"]
+
+        def fake_run(argv, **kwargs):
+            raise subprocess.TimeoutExpired(
+                command,
+                kwargs["timeout"],
+                output=b"partial \xff out\n",
+                stderr=b"partial bytes err\n",
+            )
+
+        with patch.object(
+            self.mod.subprocess, "run", side_effect=fake_run
+        ) as run:
+            result = self.mod._run_agy(
+                "/fake/agy", ["plugin", "list"], dry_run=False, home=None
+            )
+
+        run.assert_called_once()
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["stdout"], "partial \ufffd out")
+        self.assertEqual(result["stderr"], "partial bytes err")
+
+    def test_run_agy_timeout_preserves_partial_text_output(self):
+        command = ["/fake/agy", "plugin", "list"]
+
+        def fake_run(argv, **kwargs):
+            raise subprocess.TimeoutExpired(
+                command,
+                kwargs["timeout"],
+                output="partial text out\n",
+                stderr="partial text err\n",
+            )
+
+        with patch.object(
+            self.mod.subprocess, "run", side_effect=fake_run
+        ) as run:
+            result = self.mod._run_agy(
+                "/fake/agy", ["plugin", "list"], dry_run=False, home=None
+            )
+
+        run.assert_called_once()
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["stdout"], "partial text out")
+        self.assertEqual(result["stderr"], "partial text err")
+
+    def test_check_status_surfaces_agy_timeout_as_non_success(self):
+        command = ["/fake/agy", "plugin", "list"]
+
+        def fake_run(argv, **kwargs):
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+            result = self.mod.check_status(
+                home=self.home,
+                repo_root=self.root,
+                agy_bin="/fake/agy",
+                skip_agy_plugin=False,
+            )
+
+        agy = result["antigravity_plugins"]
+        self.assertEqual(agy["status"], "error")
+        self.assertTrue(agy["timed_out"])
+        self.assertNotEqual(agy.get("exit_code"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,7 @@ FULL_COMMIT_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 LOWER_COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MODE_RE = re.compile(r"^(?:0644|0755)$")
+AGY_COMMAND_TIMEOUT_SECONDS = 30
 
 
 class ReleaseError(RuntimeError):
@@ -3938,7 +3939,33 @@ def _run_agy(agy_bin: str | None, args: list[str], *, dry_run: bool, home: Path 
         }
         env["HOME"] = str(home.resolve())
     try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=AGY_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", "replace")
+        stderr = exc.stderr or ""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", "replace")
+        return {
+            "status": "error",
+            "error": (
+                f"Antigravity command timed out after "
+                f"{AGY_COMMAND_TIMEOUT_SECONDS} seconds"
+            ),
+            "timed_out": True,
+            "timeout_seconds": AGY_COMMAND_TIMEOUT_SECONDS,
+            "command": cmd,
+            "stdout": stdout.strip(),
+            "stderr": stderr.strip(),
+        }
     except OSError as exc:
         return {"status": "error", "command": cmd, "stderr": str(exc)}
     return {
