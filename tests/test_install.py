@@ -13753,5 +13753,1536 @@ class AntigravityInspectionTests(unittest.TestCase):
         self.assertEqual(result["antigravity"]["content"], "unverified")
 
 
+class StatefulAgyAdministration:
+    """In-memory fake of the administrative Antigravity plugin commands."""
+
+    def __init__(self, plugin_dir):
+        self.plugin_dir = Path(plugin_dir)
+        self.calls = []
+        self.list_failures = []
+        self.install_failures = []
+        self.entries_override = None
+        self.enabled = True
+        self.after_install = None
+
+    def entry(self, **overrides):
+        entry = {
+            "name": "superpowers-hybrid",
+            "enabled": self.enabled,
+            "version": "0.1.0",
+            "source": "antigravity",
+            "path": str(self.plugin_dir),
+            "skills": ["superpowers-hybrid"],
+        }
+        entry.update(overrides)
+        return entry
+
+    def fail_next_list(
+        self, *, exit_code=1, stdout="", stderr="list failure", timeout=False
+    ):
+        self.list_failures.append(
+            {
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "stderr": stderr,
+                "timeout": timeout,
+            }
+        )
+
+    def fail_next_install(
+        self,
+        *,
+        exit_code=1,
+        stdout="",
+        stderr="install failure",
+        timeout=False,
+        mutate=False,
+        after_install=None,
+    ):
+        self.install_failures.append(
+            {
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "stderr": stderr,
+                "timeout": timeout,
+                "mutate": mutate,
+                "after_install": after_install,
+            }
+        )
+
+    def _copy_install_source(self, source):
+        source = Path(source)
+        if os.path.lexists(self.plugin_dir):
+            if self.plugin_dir.is_symlink() or self.plugin_dir.is_file():
+                self.plugin_dir.unlink()
+            else:
+                shutil.rmtree(self.plugin_dir)
+        self.plugin_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source, self.plugin_dir)
+
+    def _current_entries(self):
+        if self.entries_override is not None:
+            return list(self.entries_override)
+        if not os.path.lexists(self.plugin_dir):
+            return []
+        return [self.entry(enabled=self.enabled)]
+
+    def run(self, argv, **kwargs):
+        args = list(argv)
+        self.calls.append((args, dict(kwargs)))
+        if len(args) >= 2 and args[1:] == ["plugin", "list", "--json"]:
+            if self.list_failures:
+                failure = self.list_failures.pop(0)
+                if failure["timeout"]:
+                    raise subprocess.TimeoutExpired(
+                        args,
+                        kwargs.get("timeout", 30),
+                        output=failure["stdout"],
+                        stderr=failure["stderr"],
+                    )
+                return subprocess.CompletedProcess(
+                    args,
+                    failure["exit_code"],
+                    failure["stdout"],
+                    failure["stderr"],
+                )
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps(self._current_entries()), ""
+            )
+        if len(args) >= 4 and args[1:3] == ["plugin", "install"]:
+            source = Path(args[3])
+            failure = (
+                self.install_failures.pop(0)
+                if self.install_failures
+                else None
+            )
+            if failure is None:
+                self._copy_install_source(source)
+                if self.after_install is not None:
+                    self.after_install(self)
+                return subprocess.CompletedProcess(args, 0, "installed\n", "")
+            if failure["mutate"]:
+                self._copy_install_source(source)
+                hook = failure.get("after_install") or self.after_install
+                if hook is not None:
+                    hook(self)
+            if failure["timeout"]:
+                raise subprocess.TimeoutExpired(
+                    args,
+                    kwargs.get("timeout", 30),
+                    output=failure["stdout"],
+                    stderr=failure["stderr"],
+                )
+            return subprocess.CompletedProcess(
+                args,
+                failure["exit_code"],
+                failure["stdout"],
+                failure["stderr"],
+            )
+        return subprocess.CompletedProcess(
+            args, 2, "", "unexpected administrative command\n"
+        )
+
+
+class SyncAgyTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_installer()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self._git("init", "-q")
+        self._git("config", "user.email", "worker@example.invalid")
+        self._git("config", "user.name", "Worker")
+        copy_real_release_files(self.repo)
+        (self.repo / "README.txt").write_text("v1\n", encoding="utf-8")
+        self.sha1 = self._commit_all("initial")
+        installed = self.mod.install_all(
+            home=self.home, repo_root=self.repo, skip_agy_plugin=True
+        )
+        self.assertTrue(installed["ok"])
+        self.data_root = (
+            self.home / ".local" / "share" / "superpowers-hybrid"
+        )
+        self.release_dir = self.data_root / "releases" / self.sha1
+        self.manifest_path = self.data_root / "releases" / f"{self.sha1}.json"
+        self.state_path = self.data_root / "state.json"
+        self.journal_path = self.data_root / "transaction.json"
+        self.current_path = self.data_root / "current"
+        self.home_resolved = self.home.resolve()
+        self.plugin_dir = (
+            self.home_resolved
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        self._copy_release_to(self.plugin_dir)
+        self.release_backup = self.root / "release-backup"
+        shutil.copytree(self.release_dir, self.release_backup)
+        self.manifest_backup = self.manifest_path.read_bytes()
+        self.state_backup = self.state_path.read_bytes()
+        self.agy = StatefulAgyAdministration(self.plugin_dir)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    def _commit_all(self, message):
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", message)
+        return self._git("rev-parse", "HEAD").strip()
+
+    def _write_and_commit(self, rel, content, message):
+        path = self.repo / rel
+        path.write_text(content, encoding="utf-8")
+        return self._commit_all(message)
+
+    def _copy_release_to(self, destination):
+        if os.path.lexists(destination):
+            if destination.is_symlink() or destination.is_file():
+                destination.unlink()
+            else:
+                shutil.rmtree(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(self.release_dir, destination)
+
+    @staticmethod
+    def _remove_path(path):
+        if not os.path.lexists(path):
+            return
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+    def _restore_release(self):
+        self._remove_path(self.release_dir)
+        self._remove_path(self.manifest_path)
+        self.release_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(self.release_backup, self.release_dir)
+        self.manifest_path.write_bytes(self.manifest_backup)
+
+    def _managed_specs(self):
+        targets = self.mod._targets(
+            self.home, None, self.home / ".config"
+        )
+        return self.mod._managed_links(
+            targets, data_root=self.data_root, repo_root=self.repo
+        )
+
+    def _managed_paths(self):
+        return {spec["key"]: Path(spec["path"]) for spec in self._managed_specs()}
+
+    def _relink_managed(self):
+        for spec in self._managed_specs():
+            path = Path(spec["path"])
+            self._remove_path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(spec["expected_target"], path)
+
+    def _reset_environment(self):
+        self._restore_release()
+        self.data_root.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_bytes(self.state_backup)
+        self._remove_path(self.current_path)
+        self.current_path.symlink_to(f"releases/{self.sha1}")
+        self._remove_path(self.journal_path)
+        self._relink_managed()
+        self._copy_release_to(self.plugin_dir)
+        self.agy = StatefulAgyAdministration(self.plugin_dir)
+
+    def _local_snapshot(self):
+        return (
+            snapshot_tree(self.data_root),
+            {
+                key: self.mod._inspect_path(path)
+                for key, path in self._managed_paths().items()
+            },
+        )
+
+    def _publish_pending_journal(self):
+        other = "1" * 40
+        after_bytes = self.mod._serialize_state(
+            {
+                "schema_version": 1,
+                "active_commit": other,
+                "previous_commit": self.sha1,
+            },
+            self.state_path,
+        )
+        journal = self.mod._build_transaction_journal(
+            "upgrade",
+            f"releases/{self.sha1}",
+            self.state_backup,
+            f"releases/{other}",
+            after_bytes,
+            path=self.journal_path,
+        )
+        self.mod._publish_transaction_journal(self.data_root, journal)
+        return self.journal_path
+
+    def _sync(self, *, agy=None, **kwargs):
+        fixture = self.agy if agy is None else agy
+        kwargs.setdefault("home", self.home)
+        kwargs.setdefault("repo_root", self.repo)
+        kwargs.setdefault("agy_bin", "/fake/agy")
+        with patch.object(
+            self.mod.subprocess, "run", side_effect=fixture.run
+        ):
+            return self.mod.sync_agy(**kwargs)
+
+    def _run_cli(self, argv, *, agy=None):
+        fixture = self.agy if agy is None else agy
+        with patch.object(
+            self.mod.subprocess, "run", side_effect=fixture.run
+        ), patch("sys.stdout", new=io.StringIO()) as out, patch(
+            "sys.stderr", new=io.StringIO()
+        ) as err:
+            code = self.mod.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _assert_required_result_fields(self, result):
+        for key in (
+            "ok",
+            "status",
+            "action",
+            "reason",
+            "active_commit",
+            "local_changed",
+            "external_mutation_attempted",
+            "before",
+            "after",
+        ):
+            self.assertIn(key, result)
+        self.assertIn(
+            "administrative",
+            result,
+        )
+        self.assertEqual(
+            set(result["administrative"].keys()),
+            {"initial_listing", "installation", "subsequent_listing"},
+        )
+        self.assertFalse(result["local_changed"])
+
+    def _assert_local_blocked(self, result, reason):
+        self._assert_required_result_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["action"], "none")
+        self.assertEqual(result["reason"], reason)
+        self.assertIsNone(result["before"])
+        self.assertIsNone(result["after"])
+        self.assertFalse(result["external_mutation_attempted"])
+        self.assertIsNone(result["administrative"]["initial_listing"])
+        self.assertIsNone(result["administrative"]["installation"])
+        self.assertIsNone(result["administrative"]["subsequent_listing"])
+        self.assertEqual(self.agy.calls, [])
+
+    def test_local_preflight_rejects_invalid_transaction_journals(self):
+        cases = ("pending", "malformed", "unsafe", "unreadable")
+        for case in cases:
+            with self.subTest(case=case):
+                self._reset_environment()
+                if case == "pending":
+                    self._publish_pending_journal()
+                    expected_reason = "pending_transaction_journal"
+                elif case == "malformed":
+                    self.journal_path.write_text("{invalid", encoding="utf-8")
+                    expected_reason = "invalid_transaction_journal"
+                elif case == "unsafe":
+                    external = self.root / "external-journal"
+                    external.write_text("{}", encoding="utf-8")
+                    self.journal_path.symlink_to(external)
+                    expected_reason = "invalid_transaction_journal"
+                else:
+                    expected_reason = "transaction_journal_inspection_error"
+                before = self._local_snapshot()
+                real_lstat = Path.lstat
+                if case == "unreadable":
+                    def failing_lstat(path):
+                        if path == self.journal_path:
+                            raise OSError("simulated journal inspection failure")
+                        return real_lstat(path)
+
+                    with patch.object(Path, "lstat", failing_lstat):
+                        result = self._sync()
+                else:
+                    result = self._sync()
+                self._assert_local_blocked(result, expected_reason)
+                self.assertEqual(self._local_snapshot(), before)
+                self.assertIn(
+                    result["reason"],
+                    {
+                        "pending_transaction_journal",
+                        "invalid_transaction_journal",
+                        "transaction_journal_inspection_error",
+                    },
+                )
+
+    def test_local_preflight_rejects_missing_corrupt_release_and_manifest(self):
+        cases = ("missing_release", "corrupt_release", "invalid_manifest")
+        for case in cases:
+            with self.subTest(case=case):
+                self._reset_environment()
+                if case == "missing_release":
+                    shutil.rmtree(self.release_dir)
+                    self.manifest_path.unlink()
+                    expected_reason = "release_unavailable"
+                elif case == "corrupt_release":
+                    (self.release_dir / "plugin.json").write_text(
+                        "corrupt\n", encoding="utf-8"
+                    )
+                    expected_reason = "release_invalid"
+                else:
+                    self.manifest_path.write_text(
+                        "{invalid", encoding="utf-8"
+                    )
+                    expected_reason = "release_invalid"
+                before = self._local_snapshot()
+                result = self._sync()
+                self._assert_local_blocked(result, expected_reason)
+                self.assertEqual(self._local_snapshot(), before)
+
+    def test_local_preflight_rejects_state_and_current_problems(self):
+        other = "2" * 40
+        other_state = self.mod._serialize_state(
+            {
+                "schema_version": 1,
+                "active_commit": other,
+                "previous_commit": self.sha1,
+            },
+            self.state_path,
+        )
+        cases = (
+            "missing_state",
+            "invalid_state",
+            "divergent_state",
+            "missing_current",
+            "foreign_current",
+            "non_symlink_current",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                self._reset_environment()
+                if case == "missing_state":
+                    self._remove_path(self.state_path)
+                    expected_reason = "state_absent"
+                elif case == "invalid_state":
+                    self.state_path.write_text("{invalid", encoding="utf-8")
+                    expected_reason = "state_invalid"
+                elif case == "divergent_state":
+                    self.state_path.write_bytes(other_state)
+                    expected_reason = "state_divergent"
+                else:
+                    if case == "missing_current":
+                        self._remove_path(self.current_path)
+                    elif case == "foreign_current":
+                        self._remove_path(self.current_path)
+                        self.current_path.symlink_to("elsewhere/current")
+                    elif case == "non_symlink_current":
+                        self._remove_path(self.current_path)
+                        self.current_path.write_text("not a link\n", encoding="utf-8")
+                    expected_reason = "state_divergent"
+                before = self._local_snapshot()
+                result = self._sync()
+                self._assert_local_blocked(result, expected_reason)
+                self.assertEqual(self._local_snapshot(), before)
+
+    def test_local_preflight_rejects_missing_foreign_and_invalid_links(self):
+        cases = ("missing", "foreign", "non_symlink", "legacy")
+        for case in cases:
+            with self.subTest(case=case):
+                self._reset_environment()
+                spec = self._managed_specs()[0]
+                link_path = Path(spec["path"])
+                self._remove_path(link_path)
+                if case == "foreign":
+                    link_path.symlink_to(self.root / "foreign-target")
+                elif case == "non_symlink":
+                    link_path.write_text("not a link\n", encoding="utf-8")
+                elif case == "legacy":
+                    link_path.symlink_to(self.repo / spec["rel"])
+                before = self._local_snapshot()
+                result = self._sync()
+                self._assert_local_blocked(result, "managed_links_invalid")
+                self.assertEqual(self._local_snapshot(), before)
+
+    def test_sync_uses_active_release_selected_by_rollback(self):
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        upgraded = self.mod.upgrade_all(
+            home=self.home, repo_root=self.repo, skip_agy_plugin=True
+        )
+        self.assertTrue(upgraded["ok"])
+        rolled = self.mod.rollback_all(
+            home=self.home, repo_root=self.repo, skip_agy_plugin=True
+        )
+        self.assertTrue(rolled["ok"])
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["active_commit"], self.sha1)
+        self.assertNotEqual(sha2, self.sha1)
+        self._remove_path(self.home_resolved / ".gemini")
+        result = self._sync()
+        self._assert_required_result_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "synchronized")
+        self.assertEqual(result["action"], "install")
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertEqual(
+            result["administrative"]["installation"]["command"][3],
+            str(self.release_dir),
+        )
+        self.assertNotIn(
+            str(self.data_root / "releases" / sha2),
+            result["administrative"]["installation"]["command"],
+        )
+
+    def test_sync_runs_from_release_without_git_or_development_checkout(self):
+        release_installer = self.release_dir / "scripts" / "install.py"
+        self.assertTrue(release_installer.is_file())
+        call_log = self.root / "external-agy-calls.jsonl"
+        fake_agy = self.root / "fake-agy-executable"
+        fake_agy.write_text(
+            f"""#!{sys.executable}
+import json, os, shutil, sys
+from pathlib import Path
+plugin = Path(os.environ["HOME"]) / ".gemini" / "config" / "plugins" / "superpowers-hybrid"
+with Path({str(call_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"argv": sys.argv[1:], "home": os.environ.get("HOME")}}) + "\\n")
+if sys.argv[1:] == ["plugin", "list", "--json"]:
+    if plugin.is_dir():
+        print(json.dumps([{{"name": "superpowers-hybrid", "enabled": True, "version": "0.1.0", "source": "antigravity", "path": str(plugin), "skills": ["superpowers-hybrid"]}}]))
+    else:
+        print("[]")
+elif len(sys.argv) == 4 and sys.argv[1:3] == ["plugin", "install"]:
+    if plugin.exists():
+        shutil.rmtree(plugin)
+    plugin.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(sys.argv[3], plugin)
+    print("installed")
+else:
+    sys.exit(3)
+""",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        self._remove_path(self.home_resolved / ".gemini")
+        removed_checkout = self.root / "removed-checkout"
+        self.repo.rename(removed_checkout)
+        empty_path = self.root / "empty-path"
+        empty_path.mkdir()
+        env = {
+            "HOME": str(self.home_resolved),
+            "PATH": str(empty_path),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(release_installer),
+                "sync-agy",
+                "--home",
+                str(self.home),
+                "--agy-bin",
+                str(fake_agy),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["status"], "synchronized")
+        self.assertEqual(payload["action"], "install")
+        self.assertFalse(payload["local_changed"])
+        self.assertFalse(self.repo.exists())
+        calls = [
+            json.loads(line)
+            for line in call_log.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(
+            [call["argv"][:3] for call in calls],
+            [
+                ["plugin", "list", "--json"],
+                ["plugin", "install", str(self.release_dir)],
+                ["plugin", "list", "--json"],
+            ],
+        )
+        self.assertEqual(
+            {call["home"] for call in calls}, {str(self.home_resolved)}
+        )
+
+    def test_synchronized_plugin_is_noop_with_single_listing(self):
+        before_local = self._local_snapshot()
+        before_plugin = snapshot_tree(self.plugin_dir)
+        result = self._sync()
+        self._assert_required_result_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "no_op")
+        self.assertEqual(result["action"], "none")
+        self.assertIsNone(result["reason"])
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertFalse(result["external_mutation_attempted"])
+        self.assertEqual(
+            result["before"],
+            {
+                "status": "synchronized",
+                "identity": "verified",
+                "content": "matching",
+                "enabled": True,
+            },
+        )
+        self.assertIsNone(result["after"])
+        self.assertEqual(
+            result["administrative"]["initial_listing"],
+            {
+                "status": "ok",
+                "exit_code": 0,
+                "command": ["/fake/agy", "plugin", "list", "--json"],
+                "stdout": result["administrative"]["initial_listing"]["stdout"],
+                "stderr": "",
+            },
+        )
+        self.assertIsNone(result["administrative"]["installation"])
+        self.assertIsNone(result["administrative"]["subsequent_listing"])
+        self.assertEqual(len(self.agy.calls), 1)
+        argv, kwargs = self.agy.calls[0]
+        self.assertEqual(argv, ["/fake/agy", "plugin", "list", "--json"])
+        self.assertEqual(kwargs["timeout"], 30)
+        self.assertEqual(kwargs["env"]["HOME"], str(self.home_resolved))
+        self.assertEqual(self._local_snapshot(), before_local)
+        self.assertEqual(snapshot_tree(self.plugin_dir), before_plugin)
+
+    def test_absent_plugin_installs_validated_release_then_verifies(self):
+        self._remove_path(self.home_resolved / ".gemini")
+        before_local = self._local_snapshot()
+        result = self._sync()
+        self._assert_required_result_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "synchronized")
+        self.assertEqual(result["action"], "install")
+        self.assertIsNone(result["reason"])
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertTrue(result["external_mutation_attempted"])
+        self.assertEqual(
+            result["before"],
+            {
+                "status": "not_installed",
+                "identity": "unknown",
+                "content": "unknown",
+                "enabled": None,
+            },
+        )
+        self.assertEqual(
+            result["after"],
+            {
+                "status": "synchronized",
+                "identity": "verified",
+                "content": "matching",
+                "enabled": True,
+            },
+        )
+        self.assertEqual(
+            [call[0][1:] for call in self.agy.calls],
+            [
+                ["plugin", "list", "--json"],
+                ["plugin", "install", str(self.release_dir)],
+                ["plugin", "list", "--json"],
+            ],
+        )
+        self.assertEqual(
+            [
+                result["administrative"][key]["status"]
+                for key in (
+                    "initial_listing",
+                    "installation",
+                    "subsequent_listing",
+                )
+            ],
+            ["ok", "ok", "ok"],
+        )
+        self.assertEqual(
+            (self.plugin_dir / "plugin.json").read_bytes(),
+            (self.release_dir / "plugin.json").read_bytes(),
+        )
+        self.assertEqual(self._local_snapshot(), before_local)
+
+    def test_verified_divergent_plugin_is_replaced_then_verified(self):
+        (self.plugin_dir / "plugin.json").write_text(
+            "changed\n", encoding="utf-8"
+        )
+        before_local = self._local_snapshot()
+        result = self._sync()
+        self._assert_required_result_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "synchronized")
+        self.assertEqual(result["action"], "replace")
+        self.assertTrue(result["external_mutation_attempted"])
+        self.assertEqual(result["before"]["status"], "out_of_sync")
+        self.assertEqual(result["before"]["identity"], "verified")
+        self.assertEqual(result["before"]["content"], "different")
+        self.assertIn(
+            "modified content: plugin.json",
+            result["before"]["diagnostics"],
+        )
+        self.assertEqual(result["after"]["status"], "synchronized")
+        self.assertEqual(
+            [call[0][1:3] for call in self.agy.calls],
+            [
+                ["plugin", "list"],
+                ["plugin", "install"],
+                ["plugin", "list"],
+            ],
+        )
+        self.assertEqual(self._local_snapshot(), before_local)
+
+    def test_disabled_plugin_is_blocked_without_mutation_or_enable(self):
+        cases = ("matching", "different")
+        for case in cases:
+            with self.subTest(case=case):
+                self._reset_environment()
+                self.agy.enabled = False
+                if case == "different":
+                    (self.plugin_dir / "plugin.json").write_text(
+                        "changed\n", encoding="utf-8"
+                    )
+                before_plugin = snapshot_tree(self.plugin_dir)
+                before_local = self._local_snapshot()
+                result = self._sync()
+                self._assert_required_result_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["action"], "none")
+                self.assertEqual(result["reason"], "plugin_disabled")
+                self.assertFalse(result["external_mutation_attempted"])
+                self.assertEqual(result["before"]["status"], "disabled")
+                self.assertEqual(result["before"]["enabled"], False)
+                self.assertIsNone(result["after"])
+                self.assertEqual(len(self.agy.calls), 1)
+                self.assertEqual(self.agy.calls[0][0][1:], ["plugin", "list", "--json"])
+                self.assertTrue(self.agy.enabled is False)
+                self.assertEqual(snapshot_tree(self.plugin_dir), before_plugin)
+                self.assertEqual(self._local_snapshot(), before_local)
+
+    def test_unverified_identity_and_content_block_without_mutation(self):
+        for case in ("identity", "content"):
+            with self.subTest(case=case):
+                self._reset_environment()
+                if case == "identity":
+                    self.agy.entries_override = [
+                        self.agy.entry(source="other")
+                    ]
+                    expected_identity = "unverified"
+                    expected_content = "unknown"
+                else:
+                    target = self.plugin_dir / "plugin.json"
+                    target.unlink()
+                    target.symlink_to(self.release_dir / "plugin.json")
+                    expected_identity = "verified"
+                    expected_content = "unverified"
+                before_plugin = snapshot_tree(self.plugin_dir)
+                before_local = self._local_snapshot()
+                result = self._sync()
+                self._assert_required_result_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["action"], "none")
+                self.assertEqual(result["reason"], "plugin_unverified")
+                self.assertEqual(result["before"]["status"], "unverified")
+                self.assertEqual(result["before"]["identity"], expected_identity)
+                self.assertEqual(result["before"]["content"], expected_content)
+                self.assertIsNone(result["after"])
+                self.assertFalse(result["external_mutation_attempted"])
+                self.assertEqual(len(self.agy.calls), 1)
+                self.assertEqual(self.agy.calls[0][0][1:], ["plugin", "list", "--json"])
+                self.assertEqual(snapshot_tree(self.plugin_dir), before_plugin)
+                self.assertEqual(self._local_snapshot(), before_local)
+
+    def test_missing_administrative_executable_reports_unavailable(self):
+        before_local = self._local_snapshot()
+        with patch.object(self.mod.shutil, "which", return_value=None) as which:
+            result = self._sync(agy_bin=None)
+        which.assert_called_once_with("agy")
+        self._assert_required_result_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["action"], "none")
+        self.assertEqual(result["reason"], "antigravity_unavailable")
+        self.assertEqual(result["before"]["status"], "unavailable")
+        self.assertIsNone(result["after"])
+        self.assertFalse(result["external_mutation_attempted"])
+        self.assertEqual(
+            result["administrative"]["initial_listing"],
+            {
+                "status": "skipped_missing_agy",
+                "command": ["agy", "plugin", "list", "--json"],
+            },
+        )
+        self.assertIsNone(result["administrative"]["installation"])
+        self.assertIsNone(result["administrative"]["subsequent_listing"])
+        self.assertEqual(self.agy.calls, [])
+        self.assertEqual(self._local_snapshot(), before_local)
+
+    def test_administrative_listing_failure_and_timeout_are_errors(self):
+        for case in ("error", "timeout"):
+            with self.subTest(case=case):
+                self._reset_environment()
+                if case == "error":
+                    self.agy.fail_next_list(
+                        exit_code=3, stdout="list-out", stderr="list-err"
+                    )
+                    expected_reason = "antigravity_listing_failed"
+                else:
+                    self.agy.fail_next_list(
+                        timeout=True, stdout="partial", stderr="timeout-err"
+                    )
+                    expected_reason = "antigravity_listing_timeout"
+                before_local = self._local_snapshot()
+                result = self._sync()
+                self._assert_required_result_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["action"], "none")
+                self.assertEqual(result["reason"], expected_reason)
+                self.assertEqual(result["before"]["status"], "error")
+                self.assertEqual(result["before"]["identity"], "unknown")
+                self.assertIsNone(result["after"])
+                self.assertFalse(result["external_mutation_attempted"])
+                self.assertEqual(len(self.agy.calls), 1)
+                raw = result["administrative"]["initial_listing"]
+                if case == "error":
+                    self.assertEqual(raw["status"], "error")
+                    self.assertEqual(raw["exit_code"], 3)
+                    self.assertEqual(raw["stdout"], "list-out")
+                    self.assertEqual(raw["stderr"], "list-err")
+                else:
+                    self.assertEqual(raw["status"], "error")
+                    self.assertTrue(raw["timed_out"])
+                    self.assertEqual(raw["timeout_seconds"], 30)
+                    self.assertEqual(raw["stdout"], "partial")
+                    self.assertEqual(raw["stderr"], "timeout-err")
+                self.assertEqual(self._local_snapshot(), before_local)
+
+    def test_successful_install_with_divergent_content_afterward_fails(self):
+        self._remove_path(self.home_resolved / ".gemini")
+
+        def diverge(fixture):
+            (fixture.plugin_dir / "plugin.json").write_text(
+                "divergent\n", encoding="utf-8"
+            )
+
+        self.agy.after_install = diverge
+        before_local = self._local_snapshot()
+        result = self._sync()
+        self._assert_required_result_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["action"], "install")
+        self.assertEqual(result["reason"], "post_install_out_of_sync")
+        self.assertTrue(result["external_mutation_attempted"])
+        self.assertEqual(result["before"]["status"], "not_installed")
+        self.assertEqual(result["after"]["status"], "out_of_sync")
+        self.assertEqual(result["after"]["content"], "different")
+        self.assertEqual(
+            result["administrative"]["installation"]["status"], "ok"
+        )
+        self.assertEqual(len(self.agy.calls), 3)
+        self.assertEqual(
+            sum(1 for call in self.agy.calls if "install" in call[0]),
+            1,
+        )
+        self.assertEqual(self._local_snapshot(), before_local)
+
+    def test_successful_install_with_unverified_result_afterward_fails(self):
+        self._remove_path(self.home_resolved / ".gemini")
+
+        def make_unverified(fixture):
+            target = fixture.plugin_dir / "plugin.json"
+            target.unlink()
+            target.symlink_to(self.release_dir / "plugin.json")
+
+        self.agy.after_install = make_unverified
+        result = self._sync()
+        self._assert_required_result_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["action"], "install")
+        self.assertEqual(result["reason"], "post_install_unverified")
+        self.assertEqual(result["after"]["status"], "unverified")
+        self.assertEqual(len(self.agy.calls), 3)
+        self.assertEqual(
+            sum(1 for call in self.agy.calls if "install" in call[0]),
+            1,
+        )
+
+    def test_successful_install_with_absent_or_disabled_result_fails(self):
+        for case in ("absent", "disabled"):
+            with self.subTest(case=case):
+                self._reset_environment()
+                self._remove_path(self.home_resolved / ".gemini")
+                if case == "absent":
+                    def hide(fixture):
+                        self._remove_path(fixture.plugin_dir)
+                        fixture.entries_override = []
+
+                    expected_reason = "post_install_not_installed"
+                    expected_after = "not_installed"
+                else:
+                    def hide(fixture):
+                        fixture.enabled = False
+
+                    expected_reason = "post_install_disabled"
+                    expected_after = "disabled"
+                self.agy.after_install = hide
+                result = self._sync()
+                self._assert_required_result_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["action"], "install")
+                self.assertEqual(result["reason"], expected_reason)
+                self.assertEqual(result["after"]["status"], expected_after)
+                self.assertEqual(len(self.agy.calls), 3)
+
+    def test_successful_install_with_failed_post_install_listing_fails(self):
+        self._remove_path(self.home_resolved / ".gemini")
+
+        def fail_next_listing(fixture):
+            fixture.fail_next_list(
+                exit_code=4, stdout="post-out", stderr="post-err"
+            )
+
+        self.agy.after_install = fail_next_listing
+        result = self._sync()
+        self._assert_required_result_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["action"], "install")
+        self.assertEqual(result["reason"], "post_install_listing_failed")
+        self.assertEqual(result["after"]["status"], "error")
+        self.assertEqual(
+            result["administrative"]["installation"]["status"], "ok"
+        )
+        subsequent = result["administrative"]["subsequent_listing"]
+        self.assertEqual(subsequent["status"], "error")
+        self.assertEqual(subsequent["exit_code"], 4)
+        self.assertEqual(subsequent["stdout"], "post-out")
+        self.assertEqual(subsequent["stderr"], "post-err")
+        self.assertEqual(len(self.agy.calls), 3)
+
+    def test_failed_and_timed_out_install_perform_observational_inspection(self):
+        for case in ("error", "timeout"):
+            with self.subTest(case=case):
+                self._reset_environment()
+                self._remove_path(self.home_resolved / ".gemini")
+                if case == "error":
+                    self.agy.fail_next_install(
+                        exit_code=3, stdout="install-out", stderr="install-err"
+                    )
+                    expected_reason = "installation_failed"
+                else:
+                    self.agy.fail_next_install(
+                        timeout=True, stdout="partial", stderr="slow"
+                    )
+                    expected_reason = "installation_timeout"
+                result = self._sync()
+                self._assert_required_result_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["action"], "install")
+                self.assertEqual(result["reason"], expected_reason)
+                self.assertTrue(result["external_mutation_attempted"])
+                self.assertEqual(result["before"]["status"], "not_installed")
+                self.assertEqual(result["after"]["status"], "not_installed")
+                self.assertEqual(len(self.agy.calls), 3)
+                self.assertEqual(
+                    [call[0][1:3] for call in self.agy.calls],
+                    [
+                        ["plugin", "list"],
+                        ["plugin", "install"],
+                        ["plugin", "list"],
+                    ],
+                )
+                self.assertEqual(
+                    result["administrative"]["subsequent_listing"]["status"],
+                    "ok",
+                )
+                installation = result["administrative"]["installation"]
+                if case == "error":
+                    self.assertEqual(installation["status"], "error")
+                    self.assertEqual(installation["exit_code"], 3)
+                    self.assertEqual(installation["stdout"], "install-out")
+                    self.assertEqual(installation["stderr"], "install-err")
+                else:
+                    self.assertEqual(installation["status"], "error")
+                    self.assertTrue(installation["timed_out"])
+                    self.assertEqual(installation["timeout_seconds"], 30)
+                    self.assertEqual(installation["stdout"], "partial")
+                    self.assertEqual(installation["stderr"], "slow")
+
+    def test_failed_install_with_synchronized_observation_remains_failure(self):
+        self._remove_path(self.home_resolved / ".gemini")
+        self.agy.fail_next_install(
+            exit_code=1,
+            stdout="install-out",
+            stderr="install-err",
+            mutate=True,
+        )
+        result = self._sync()
+        self._assert_required_result_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["action"], "install")
+        self.assertEqual(result["reason"], "installation_failed")
+        self.assertTrue(result["external_mutation_attempted"])
+        self.assertEqual(result["before"]["status"], "not_installed")
+        self.assertEqual(result["after"]["status"], "synchronized")
+        self.assertEqual(
+            result["administrative"]["installation"],
+            {
+                "status": "error",
+                "exit_code": 1,
+                "command": [
+                    "/fake/agy",
+                    "plugin",
+                    "install",
+                    str(self.release_dir),
+                ],
+                "stdout": "install-out",
+                "stderr": "install-err",
+            },
+        )
+        self.assertEqual(
+            result["administrative"]["subsequent_listing"]["status"], "ok"
+        )
+        self.assertEqual(len(self.agy.calls), 3)
+        self.assertNotIn("exit_code", result["after"])
+        self.assertNotEqual(
+            result["administrative"]["subsequent_listing"], result["after"]
+        )
+
+    def test_sync_never_retries_or_reruns_uninstall_enable(self):
+        cases = ("no_op", "blocked", "install_failed", "verify_failed")
+        for case in cases:
+            with self.subTest(case=case):
+                self._reset_environment()
+                if case == "no_op":
+                    expected_verbs = ["list"]
+                elif case == "blocked":
+                    self.agy.enabled = False
+                    expected_verbs = ["list"]
+                elif case == "install_failed":
+                    self._remove_path(self.home_resolved / ".gemini")
+                    self.agy.fail_next_install(exit_code=1)
+                    expected_verbs = ["list", "install", "list"]
+                else:
+                    self._remove_path(self.home_resolved / ".gemini")
+                    self.agy.after_install = lambda fixture: (
+                        fixture.plugin_dir / "plugin.json"
+                    ).write_text("changed\n", encoding="utf-8")
+                    expected_verbs = ["list", "install", "list"]
+                result = self._sync()
+                self._assert_required_result_fields(result)
+                verbs = [call[0][2] for call in self.agy.calls]
+                self.assertEqual(verbs, expected_verbs)
+                self.assertNotIn("uninstall", verbs)
+                self.assertNotIn("enable", verbs)
+                self.assertLessEqual(len(self.agy.calls), 3)
+                self.assertEqual(verbs.count("install") <= 1, True)
+                if case in ("install_failed", "verify_failed"):
+                    self.assertFalse(result["ok"])
+                    self.assertTrue(result["external_mutation_attempted"])
+                elif case == "blocked":
+                    self.assertFalse(result["ok"])
+
+    def test_raw_administrative_results_and_semantics_are_separate(self):
+        self._remove_path(self.home_resolved / ".gemini")
+        self.agy.fail_next_install(
+            exit_code=3, stdout="install stdout\n", stderr="install stderr\n"
+        )
+        result = self._sync()
+        self._assert_required_result_fields(result)
+        self.assertEqual(
+            result["administrative"]["initial_listing"],
+            {
+                "status": "ok",
+                "exit_code": 0,
+                "command": ["/fake/agy", "plugin", "list", "--json"],
+                "stdout": "[]",
+                "stderr": "",
+            },
+        )
+        self.assertEqual(
+            result["administrative"]["installation"],
+            {
+                "status": "error",
+                "exit_code": 3,
+                "command": [
+                    "/fake/agy",
+                    "plugin",
+                    "install",
+                    str(self.release_dir),
+                ],
+                "stdout": "install stdout",
+                "stderr": "install stderr",
+            },
+        )
+        self.assertEqual(
+            result["administrative"]["subsequent_listing"],
+            {
+                "status": "ok",
+                "exit_code": 0,
+                "command": ["/fake/agy", "plugin", "list", "--json"],
+                "stdout": "[]",
+                "stderr": "",
+            },
+        )
+        for semantic in (result["before"], result["after"]):
+            self.assertEqual(
+                set(semantic.keys()),
+                {"status", "identity", "content", "enabled"},
+            )
+        self.assertNotIn("exit_code", result["before"])
+        self.assertNotIn("stderr", result["after"])
+        rendered = json.dumps(result)
+        self.assertNotIn('"files":', rendered)
+        self.assertNotIn('"manifest"', rendered)
+
+    def test_valid_dry_run_does_not_call_antigravity_or_change_files(self):
+        before_home = snapshot_tree(self.home)
+        before_repo = snapshot_tree(self.repo)
+        result = self._sync(dry_run=True)
+        self._assert_required_result_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "dry_run")
+        self.assertEqual(result["action"], "inspect_then_sync_if_required")
+        self.assertIsNone(result["reason"])
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertFalse(result["external_mutation_attempted"])
+        self.assertIsNone(result["before"])
+        self.assertIsNone(result["after"])
+        self.assertEqual(result["release"]["commit"], self.sha1)
+        self.assertEqual(result["release"]["status"], "valid")
+        self.assertTrue(result["release"]["valid"])
+        self.assertIsNone(result["administrative"]["initial_listing"])
+        self.assertIsNone(result["administrative"]["installation"])
+        self.assertIsNone(result["administrative"]["subsequent_listing"])
+        self.assertEqual(self.agy.calls, [])
+        self.assertEqual(snapshot_tree(self.home), before_home)
+        self.assertEqual(snapshot_tree(self.repo), before_repo)
+        self.assertNotIn('"files"', json.dumps(result))
+
+    def test_invalid_local_dry_run_fails_without_administrative_calls(self):
+        cases = ("journal", "release", "state")
+        for case in cases:
+            with self.subTest(case=case):
+                self._reset_environment()
+                if case == "journal":
+                    self._publish_pending_journal()
+                    expected = "pending_transaction_journal"
+                elif case == "release":
+                    (self.release_dir / "plugin.json").write_text(
+                        "corrupt\n", encoding="utf-8"
+                    )
+                    expected = "release_invalid"
+                else:
+                    self._remove_path(self.state_path)
+                    expected = "state_absent"
+                before_local = self._local_snapshot()
+                result = self._sync(dry_run=True)
+                self._assert_local_blocked(result, expected)
+                self.assertIsNone(result["release"] if case == "journal" else None)
+                self.assertEqual(self._local_snapshot(), before_local)
+
+    def test_dry_run_does_not_infer_external_plugin_state(self):
+        results = []
+        for case in ("synchronized", "absent", "divergent", "disabled"):
+            with self.subTest(case=case):
+                self._reset_environment()
+                if case == "absent":
+                    self._remove_path(self.home_resolved / ".gemini")
+                elif case == "divergent":
+                    (self.plugin_dir / "plugin.json").write_text(
+                        "changed\n", encoding="utf-8"
+                    )
+                elif case == "disabled":
+                    self.agy.enabled = False
+                result = self._sync(dry_run=True)
+                self._assert_required_result_fields(result)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["status"], "dry_run")
+                self.assertEqual(result["action"], "inspect_then_sync_if_required")
+                self.assertIsNone(result["before"])
+                self.assertIsNone(result["after"])
+                self.assertFalse(result["external_mutation_attempted"])
+                self.assertEqual(self.agy.calls, [])
+                results.append(
+                    {
+                        key: result[key]
+                        for key in (
+                            "ok",
+                            "status",
+                            "action",
+                            "reason",
+                            "active_commit",
+                            "local_changed",
+                            "external_mutation_attempted",
+                            "before",
+                            "after",
+                        )
+                    }
+                )
+        self.assertTrue(all(item == results[0] for item in results))
+
+    def test_cli_accepts_documented_arguments_and_dispatches(self):
+        parser = self.mod.build_parser()
+        custom_bin = self.root / "parser-bin"
+        parsed = parser.parse_args(
+            [
+                "sync-agy",
+                "--home",
+                str(self.home),
+                "--bin-dir",
+                str(custom_bin),
+                "--agy-bin",
+                "/custom/agy",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(parsed.command, "sync-agy")
+        self.assertEqual(parsed.home, self.home)
+        self.assertEqual(parsed.bin_dir, custom_bin)
+        self.assertEqual(parsed.agy_bin, "/custom/agy")
+        self.assertTrue(parsed.dry_run)
+
+        defaults = parser.parse_args(["sync-agy"])
+        self.assertIsNone(defaults.home)
+        self.assertIsNone(defaults.bin_dir)
+        self.assertIsNone(defaults.agy_bin)
+        self.assertFalse(defaults.dry_run)
+
+        fake_result = {
+            "ok": True,
+            "status": "dry_run",
+            "action": "inspect_then_sync_if_required",
+            "reason": None,
+            "active_commit": self.sha1,
+            "local_changed": False,
+            "external_mutation_attempted": False,
+            "before": None,
+            "after": None,
+        }
+        with patch.object(
+            self.mod, "sync_agy", return_value=fake_result
+        ) as sync, patch("sys.stdout", new=io.StringIO()) as out, patch(
+            "sys.stderr", new=io.StringIO()
+        ) as err:
+            code = self.mod.main(
+                [
+                    "sync-agy",
+                    "--home",
+                    str(self.home),
+                    "--bin-dir",
+                    str(custom_bin),
+                    "--agy-bin",
+                    "/custom/agy",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(json.loads(out.getvalue()), fake_result)
+        sync.assert_called_once_with(
+            home=self.home,
+            bin_dir=custom_bin,
+            agy_bin="/custom/agy",
+            dry_run=True,
+        )
+
+    def test_cli_rejects_incompatible_options(self):
+        rejected = (
+            ("--commit", self.sha1),
+            ("--force",),
+            ("--init-config",),
+            ("--skip-agy",),
+            ("--skip-agy-plugin",),
+        )
+        for option in rejected:
+            with self.subTest(option=option):
+                with patch.object(
+                    self.mod,
+                    "sync_agy",
+                    side_effect=AssertionError("invalid CLI must not dispatch"),
+                ), patch("sys.stdout", new=io.StringIO()), patch(
+                    "sys.stderr", new=io.StringIO()
+                ) as err:
+                    with self.assertRaises(SystemExit) as ctx:
+                        self.mod.main(["sync-agy", *option])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("unrecognized arguments", err.getvalue())
+
+    def test_cli_emits_json_and_exit_codes_for_sync_outcomes(self):
+        cases = (
+            "no_op",
+            "synchronized",
+            "blocked",
+            "error",
+            "unavailable",
+            "local_blocked",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                self._reset_environment()
+                argv = [
+                    "sync-agy",
+                    "--home",
+                    str(self.home),
+                    "--agy-bin",
+                    "/fake/agy",
+                ]
+                if case == "synchronized":
+                    self._remove_path(self.home_resolved / ".gemini")
+                elif case == "blocked":
+                    self.agy.enabled = False
+                elif case == "error":
+                    self.agy.fail_next_list(exit_code=2)
+                elif case == "unavailable":
+                    argv = ["sync-agy", "--home", str(self.home)]
+                elif case == "local_blocked":
+                    self._publish_pending_journal()
+                if case == "unavailable":
+                    with patch.object(
+                        self.mod.shutil, "which", return_value=None
+                    ):
+                        code, stdout, stderr = self._run_cli(argv)
+                else:
+                    code, stdout, stderr = self._run_cli(argv)
+                expected = {
+                    "no_op": (0, "no_op"),
+                    "synchronized": (0, "synchronized"),
+                    "blocked": (1, "blocked"),
+                    "error": (1, "error"),
+                    "unavailable": (1, "unavailable"),
+                    "local_blocked": (1, "blocked"),
+                }[case]
+                self.assertEqual(stderr, "")
+                self.assertEqual(code, expected[0])
+                payload = json.loads(stdout)
+                self._assert_required_result_fields(payload)
+                self.assertEqual(payload["status"], expected[1])
+                self.assertEqual(payload["ok"], expected[0] == 0)
+
+    def test_sync_preserves_explicit_home_custom_bin_and_agy_bin(self):
+        custom_home = self.root / "custom-home"
+        custom_home.mkdir()
+        custom_bin = self.root / "custom-bin"
+        installed = self.mod.install_all(
+            home=custom_home,
+            bin_dir=custom_bin,
+            repo_root=self.repo,
+            skip_agy_plugin=True,
+        )
+        self.assertTrue(installed["ok"])
+        custom_data = custom_home / ".local" / "share" / "superpowers-hybrid"
+        custom_release = custom_data / "releases" / self.sha1
+        custom_home_resolved = custom_home.resolve()
+        custom_plugin = (
+            custom_home_resolved
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        fixture = StatefulAgyAdministration(custom_plugin)
+        isolated_data = self.root / "isolated-data"
+        isolated_config = self.root / "isolated-config"
+        env = {
+            "HOME": "/unrelated/home",
+            "XDG_DATA_HOME": str(isolated_data),
+            "XDG_CONFIG_HOME": str(isolated_config),
+        }
+        with patch.dict(os.environ, env, clear=True):
+            result = self._sync(
+                agy=fixture,
+                home=custom_home,
+                bin_dir=custom_bin,
+                agy_bin="/custom/agy",
+            )
+        self._assert_required_result_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "synchronized")
+        self.assertEqual([call[0][0] for call in fixture.calls], [
+            "/custom/agy",
+            "/custom/agy",
+            "/custom/agy",
+        ])
+        for _, kwargs in fixture.calls:
+            submitted = kwargs["env"]
+            self.assertEqual(submitted["HOME"], str(custom_home_resolved))
+            self.assertFalse(any(key.startswith("XDG_") for key in submitted))
+            self.assertNotIn("GEMINI_HOME", submitted)
+        self.assertEqual(
+            fixture.calls[1][0][1:3], ["plugin", "install"]
+        )
+        self.assertEqual(
+            fixture.calls[1][0][3], str(custom_release)
+        )
+        self.assertFalse(isolated_data.exists())
+        self.assertFalse(isolated_config.exists())
+
+        custom_link = custom_bin / "delegate-cli"
+        custom_link.unlink()
+        blocked = self._sync(
+            agy=fixture,
+            home=custom_home,
+            bin_dir=custom_bin,
+            agy_bin="/custom/agy",
+            dry_run=True,
+        )
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["reason"], "managed_links_invalid")
+
+    def test_sync_honors_xdg_data_home_when_no_explicit_home(self):
+        xdg_data = self.root / "xdg-data"
+        env = {
+            "HOME": str(self.home_resolved),
+            "XDG_DATA_HOME": str(xdg_data),
+            "XDG_CONFIG_HOME": str(self.root / "xdg-config"),
+        }
+        result = self.mod.sync_agy(
+            home=None,
+            bin_dir=None,
+            env=env,
+            repo_root=self.repo,
+            agy_bin="/fake/agy",
+            dry_run=True,
+        )
+        self._assert_required_result_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["reason"], "state_absent")
+        self.assertIn(
+            str(xdg_data / "superpowers-hybrid" / "state.json"),
+            result["error"],
+        )
+        self.assertEqual(self.agy.calls, [])
+
+    def test_sync_preserves_local_lifecycle_artifacts_across_outcomes(self):
+        for case in ("no_op", "install", "replace", "blocked", "error", "dry_run"):
+            with self.subTest(case=case):
+                self._reset_environment()
+                if case == "install":
+                    self._remove_path(self.home_resolved / ".gemini")
+                elif case == "replace":
+                    (self.plugin_dir / "plugin.json").write_text(
+                        "changed\n", encoding="utf-8"
+                    )
+                elif case == "blocked":
+                    self.agy.enabled = False
+                elif case == "error":
+                    self.agy.fail_next_list(exit_code=2)
+                before = self._local_snapshot()
+                self._sync(dry_run=(case == "dry_run"))
+                self.assertEqual(self._local_snapshot(), before)
+
+    def test_existing_lifecycle_commands_still_require_skip_flag(self):
+        for operation in (
+            self.mod.install_all,
+            self.mod.uninstall_all,
+            self.mod.upgrade_all,
+            self.mod.rollback_all,
+        ):
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaises(self.mod.ReleaseError):
+                    operation(
+                        home=self.home,
+                        repo_root=self.repo,
+                        skip_agy_plugin=False,
+                    )
+        result = self.mod.check_status(
+            home=self.home,
+            repo_root=self.repo,
+            skip_agy_plugin=True,
+            agy_bin="/fake/agy",
+        )
+        self.assertEqual(
+            result["antigravity_plugins"], {"status": "skipped_by_flag"}
+        )
+        self.assertEqual(
+            result["antigravity"]["status"], "skipped_by_flag"
+        )
+        self.assertEqual(self.agy.calls, [])
+
+    def test_sync_loads_validated_manifest_once(self):
+        self._remove_path(self.home_resolved / ".gemini")
+        real_load = self.mod._load_manifest
+        loaded = []
+
+        def tracking_load(path):
+            loaded.append(Path(path))
+            return real_load(path)
+
+        with patch.object(self.mod, "_load_manifest", side_effect=tracking_load):
+            result = self._sync()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "synchronized")
+        self.assertEqual(loaded, [self.manifest_path])
+
+    def test_sync_resolves_executable_once_for_all_administrative_calls(self):
+        self._remove_path(self.home_resolved / ".gemini")
+        with patch.object(
+            self.mod.shutil, "which", return_value="/resolved/agy"
+        ) as which:
+            result = self._sync(agy_bin=None)
+        which.assert_called_once_with("agy")
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            [call[0][0] for call in self.agy.calls],
+            ["/resolved/agy", "/resolved/agy", "/resolved/agy"],
+        )
+
+    def test_strict_release_validation_and_shared_routine_skip_contract(self):
+        skipped = self._sync(skip_agy_plugin=True)
+        self._assert_required_result_fields(skipped)
+        self.assertTrue(skipped["ok"])
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertEqual(skipped["action"], "none")
+        self.assertEqual(skipped["reason"], "skipped_by_flag")
+        self.assertIsNone(skipped["before"])
+        self.assertIsNone(skipped["after"])
+        self.assertEqual(self.agy.calls, [])
+
+        (self.release_dir / "plugin.json").chmod(0o600)
+        with self.assertRaises(self.mod.ReleaseInvalidError):
+            self.mod.validate_release(
+                self.release_dir,
+                self.manifest_path,
+                expected_commit=self.sha1,
+            )
+        blocked = self._sync()
+        self._assert_required_result_fields(blocked)
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["reason"], "release_invalid")
+        self.assertEqual(self.agy.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

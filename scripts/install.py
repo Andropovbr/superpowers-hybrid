@@ -4274,6 +4274,311 @@ def _antigravity_semantic_result(
     )
 
 
+def _sync_agy_result(
+    *,
+    ok: bool,
+    status: str,
+    action: str,
+    reason: str | None = None,
+    active_commit: str | None = None,
+    external_mutation_attempted: bool = False,
+    before: dict | None = None,
+    after: dict | None = None,
+    release: dict | None = None,
+    administrative: dict | None = None,
+    error: str | None = None,
+) -> dict:
+    """Build the structured result shared by explicit and lifecycle sync calls."""
+    result = {
+        "ok": ok,
+        "status": status,
+        "action": action,
+        "reason": reason,
+        "active_commit": active_commit,
+        "local_changed": False,
+        "external_mutation_attempted": external_mutation_attempted,
+        "before": before,
+        "after": after,
+        "release": release,
+        "administrative": (
+            {
+                "initial_listing": None,
+                "installation": None,
+                "subsequent_listing": None,
+            }
+            if administrative is None
+            else administrative
+        ),
+    }
+    if error is not None:
+        result["error"] = error
+    return result
+
+
+def _sync_agy_reason_from_journal(transaction: dict) -> str:
+    status = transaction.get("status")
+    if status == "valid":
+        return "pending_transaction_journal"
+    if status == "invalid":
+        return "invalid_transaction_journal"
+    if status == "inspection_error":
+        return "transaction_journal_inspection_error"
+    return "transaction_journal_blocked"
+
+
+def sync_agy(
+    *,
+    home: Path | None = None,
+    bin_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
+    agy_bin: str | None = None,
+    dry_run: bool = False,
+    skip_agy_plugin: bool = False,
+) -> dict:
+    """Synchronize the Antigravity plugin from the validated active stable release."""
+    administrative = {
+        "initial_listing": None,
+        "installation": None,
+        "subsequent_listing": None,
+    }
+    if skip_agy_plugin:
+        return _sync_agy_result(
+            ok=True,
+            status="skipped",
+            action="none",
+            reason="skipped_by_flag",
+            administrative=administrative,
+        )
+    if repo_root is None:
+        repo_root = REPO_ROOT
+    home_dir, config_home = _resolve_home(home, env)
+    data_root = resolve_data_root(home=home, env=env)
+    targets = _targets(home_dir, bin_dir, config_home)
+    specs = _managed_links(
+        targets,
+        data_root=data_root,
+        repo_root=Path(repo_root),
+    )
+    guard = _transaction_mutation_guard(data_root, "sync-agy")
+    if guard["blocked"]:
+        return _sync_agy_result(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason=_sync_agy_reason_from_journal(guard["transaction"]),
+            administrative=administrative,
+            error=guard["error"],
+        )
+    preflight = _switch_preflight(data_root, specs)
+    if not preflight["ok"]:
+        release_entry = preflight.get("release_entry") or {}
+        state_entry = preflight.get("state_entry") or {}
+        return _sync_agy_result(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason=preflight.get("reason", "local_preflight_failed"),
+            active_commit=release_entry.get("commit")
+            or state_entry.get("active_commit"),
+            release=dict(release_entry) if release_entry else None,
+            administrative=administrative,
+            error=preflight["error"],
+        )
+    release_entry = preflight["release_entry"]
+    release = dict(release_entry)
+    manifest = preflight["manifest"]
+    active_commit = release_entry["commit"]
+    transaction_info = guard["transaction"]
+    if dry_run:
+        return _sync_agy_result(
+            ok=True,
+            status="dry_run",
+            action="inspect_then_sync_if_required",
+            active_commit=active_commit,
+            release=release,
+            administrative=administrative,
+        )
+
+    resolved_agy = agy_bin if agy_bin is not None else shutil.which("agy")
+    agy_home = home_dir if home is not None else None
+
+    def run_agy(args: list[str]) -> dict:
+        if resolved_agy is None:
+            return {"status": "skipped_missing_agy", "command": ["agy", *args]}
+        return _run_agy(resolved_agy, args, dry_run=False, home=agy_home)
+
+    def classify(agy_result: dict) -> dict:
+        return _antigravity_semantic_result(
+            agy_result,
+            home=home,
+            env=env,
+            release_info=release_entry,
+            transaction_info=transaction_info,
+            manifest=manifest,
+        )
+
+    list_args = ["plugin", "list", "--json"]
+    administrative["initial_listing"] = run_agy(list_args)
+    before = classify(administrative["initial_listing"])
+    initial_status = before["status"]
+    if initial_status == "synchronized":
+        return _sync_agy_result(
+            ok=True,
+            status="no_op",
+            action="none",
+            active_commit=active_commit,
+            before=before,
+            release=release,
+            administrative=administrative,
+        )
+    if initial_status == "disabled":
+        return _sync_agy_result(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason="plugin_disabled",
+            active_commit=active_commit,
+            before=before,
+            release=release,
+            administrative=administrative,
+        )
+    if initial_status == "unverified":
+        return _sync_agy_result(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason="plugin_unverified",
+            active_commit=active_commit,
+            before=before,
+            release=release,
+            administrative=administrative,
+            error="; ".join(before.get("diagnostics", [])) or None,
+        )
+    if initial_status == "skipped_by_flag":
+        return _sync_agy_result(
+            ok=True,
+            status="skipped",
+            action="none",
+            reason="skipped_by_flag",
+            active_commit=active_commit,
+            before=before,
+            release=release,
+            administrative=administrative,
+        )
+    if initial_status == "unavailable":
+        return _sync_agy_result(
+            ok=False,
+            status="unavailable",
+            action="none",
+            reason="antigravity_unavailable",
+            active_commit=active_commit,
+            before=before,
+            release=release,
+            administrative=administrative,
+            error="; ".join(before.get("diagnostics", [])) or None,
+        )
+    if initial_status == "error":
+        reason = (
+            "antigravity_listing_timeout"
+            if administrative["initial_listing"].get("timed_out")
+            else "antigravity_listing_failed"
+        )
+        return _sync_agy_result(
+            ok=False,
+            status="error",
+            action="none",
+            reason=reason,
+            active_commit=active_commit,
+            before=before,
+            release=release,
+            administrative=administrative,
+            error=(
+                administrative["initial_listing"].get("error")
+                or "; ".join(before.get("diagnostics", []))
+                or None
+            ),
+        )
+    if initial_status not in ("not_installed", "out_of_sync"):
+        return _sync_agy_result(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason="unexpected_plugin_state",
+            active_commit=active_commit,
+            before=before,
+            release=release,
+            administrative=administrative,
+            error=f"Unexpected Antigravity semantic status: {initial_status}",
+        )
+
+    action = "install" if initial_status == "not_installed" else "replace"
+    release_dir = _lexical_absolute(Path(release_entry["release_dir"]))
+    external_mutation_attempted = True
+    administrative["installation"] = run_agy(
+        ["plugin", "install", str(release_dir)]
+    )
+    installation = administrative["installation"]
+    administrative["subsequent_listing"] = run_agy(list_args)
+    after = classify(administrative["subsequent_listing"])
+
+    if installation.get("status") != "ok":
+        if installation.get("timed_out"):
+            reason = "installation_timeout"
+        elif installation.get("status") == "skipped_missing_agy":
+            reason = "installation_unavailable"
+        else:
+            reason = "installation_failed"
+        return _sync_agy_result(
+            ok=False,
+            status="error",
+            action=action,
+            reason=reason,
+            active_commit=active_commit,
+            external_mutation_attempted=external_mutation_attempted,
+            before=before,
+            after=after,
+            release=release,
+            administrative=administrative,
+            error=installation.get("error")
+            or "; ".join(before.get("diagnostics", []))
+            or None,
+        )
+    if after["status"] != "synchronized":
+        reason = (
+            "post_install_listing_failed"
+            if after["status"] == "error"
+            else f"post_install_{after['status']}"
+        )
+        return _sync_agy_result(
+            ok=False,
+            status="error",
+            action=action,
+            reason=reason,
+            active_commit=active_commit,
+            external_mutation_attempted=external_mutation_attempted,
+            before=before,
+            after=after,
+            release=release,
+            administrative=administrative,
+            error=(
+                "; ".join(after.get("diagnostics", []))
+                or "Post-install verification did not observe synchronized content"
+            ),
+        )
+    return _sync_agy_result(
+        ok=True,
+        status="synchronized",
+        action=action,
+        active_commit=active_commit,
+        external_mutation_attempted=external_mutation_attempted,
+        before=before,
+        after=after,
+        release=release,
+        administrative=administrative,
+    )
+
+
 def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
     """Verify an existing consistent stable installation before a release switch."""
     state_path = _state_path(data_root)
@@ -4298,6 +4603,7 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
         )
         return {
             "ok": False,
+            "reason": "state_absent",
             "error": f"Refusing lifecycle switch: {message}",
             "state_entry": {
                 "path": str(state_path),
@@ -4314,6 +4620,7 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
         message = state_info["error"]
         return {
             "ok": False,
+            "reason": "state_invalid",
             "error": f"Existing state file is invalid; refusing mutation: {message}",
             "state_entry": {
                 "path": str(state_path),
@@ -4330,6 +4637,7 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
         message = state_info["error"]
         return {
             "ok": False,
+            "reason": "state_inspection_error",
             "error": f"Cannot inspect state file {state_path}: {message}",
             "state_entry": {
                 "path": str(state_path),
@@ -4358,8 +4666,15 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
             )
         else:
             current_entry = not_attempted_current
+        if "state_divergence" in base:
+            reason = "state_divergent"
+        elif base.get("current_status") == "inspection_error":
+            reason = "current_inspection_error"
+        else:
+            reason = f"state_{base['state_status']}"
         return {
             "ok": False,
+            "reason": reason,
             "error": f"Refusing lifecycle switch: {base['state_error']}",
             "state_entry": state_entry,
             "current_entry": current_entry,
@@ -4380,6 +4695,7 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
     if pointer["kind"] != "owned" or pointer["commit"] != active:
         return {
             "ok": False,
+            "reason": "current_state_mismatch",
             "error": (
                 f"Refusing lifecycle switch: current pointer {current_path} does not "
                 f"match state active commit {active}"
@@ -4406,11 +4722,14 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
         "error": None,
     }
     try:
-        validate_release(release_dir, manifest_path, expected_commit=active)
+        manifest = validate_release(
+            release_dir, manifest_path, expected_commit=active
+        )
     except ReleaseUnavailableError as exc:
         release_entry.update(status="unavailable", valid=False, error=str(exc))
         return {
             "ok": False,
+            "reason": "release_unavailable",
             "error": f"Active release {active} is unavailable: {exc}",
             "state_entry": state_entry,
             "current_entry": current_entry,
@@ -4421,6 +4740,7 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
         release_entry.update(status="invalid", valid=False, error=str(exc))
         return {
             "ok": False,
+            "reason": "release_invalid",
             "error": f"Active release {active} is invalid: {exc}",
             "state_entry": state_entry,
             "current_entry": current_entry,
@@ -4431,6 +4751,7 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
         release_entry.update(status="inspection_error", valid=False, error=str(exc))
         return {
             "ok": False,
+            "reason": "release_inspection_error",
             "error": f"Cannot inspect active release {active}: {exc}",
             "state_entry": state_entry,
             "current_entry": current_entry,
@@ -4441,6 +4762,7 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
         release_entry.update(status="inspection_error", valid=False, error=str(exc))
         return {
             "ok": False,
+            "reason": "release_inspection_error",
             "error": f"Cannot verify active release {active}: {exc}",
             "state_entry": state_entry,
             "current_entry": current_entry,
@@ -4510,6 +4832,7 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
     if link_errors:
         return {
             "ok": False,
+            "reason": "managed_links_invalid",
             "error": (
                 "Managed link ownership verification failed; refusing switch: "
                 + "; ".join(link_errors)
@@ -4521,6 +4844,7 @@ def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
         }
     return {
         "ok": True,
+        "manifest": manifest,
         "state_info": state_info,
         "current_info": {
             "state": "owned",
@@ -6286,6 +6610,12 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--force", action="store_true", default=False)
             p.add_argument("--init-config", action="store_true", default=False)
 
+    sync = sub.add_parser("sync-agy")
+    sync.add_argument("--home", type=Path, default=None)
+    sync.add_argument("--bin-dir", type=Path, default=None)
+    sync.add_argument("--agy-bin", default=None)
+    sync.add_argument("--dry-run", action="store_true", default=False)
+
     recover = sub.add_parser("recover")
     recover.add_argument("--home", type=Path, default=None)
     recover.add_argument("--bin-dir", type=Path, default=None)
@@ -6340,6 +6670,15 @@ def main(argv: list[str] | None = None) -> int:
                 bin_dir=args.bin_dir,
                 commit=args.commit,
                 skip_agy_plugin=args.skip_agy_plugin,
+                agy_bin=args.agy_bin,
+                dry_run=args.dry_run,
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res["ok"] else 1
+        if args.command == "sync-agy":
+            res = sync_agy(
+                home=args.home,
+                bin_dir=args.bin_dir,
                 agy_bin=args.agy_bin,
                 dry_run=args.dry_run,
             )
