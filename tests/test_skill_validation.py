@@ -1,12 +1,15 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / "skills" / "superpowers-hybrid"
@@ -15,6 +18,7 @@ OPENAI_YAML = SKILL_DIR / "agents" / "openai.yaml"
 CONTRACT_MD = SKILL_DIR / "references" / "cli-contract.md"
 ROUTING_MD = SKILL_DIR / "references" / "routing-and-gates.md"
 PLUGIN_JSON = REPO_ROOT / "plugin.json"
+AGY_INTEGRATION_ENV = "SH_RUN_AGY_INTEGRATION"
 
 FORBIDDEN_PATTERNS = (
     "/home/",
@@ -27,6 +31,10 @@ FORBIDDEN_PATTERNS = (
     "7.0.1",
     ".codex/plugins/cache",
 )
+
+
+def agy_integration_enabled() -> bool:
+    return os.environ.get(AGY_INTEGRATION_ENV) == "1"
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -59,24 +67,104 @@ class SkillValidationTests(unittest.TestCase):
         data = json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))
         self.assertEqual(data.get("name"), "superpowers-hybrid")
 
-        agy_bin = shutil.which("agy")
-        if agy_bin:
-            proc = subprocess.run(
-                [agy_bin, "plugin", "validate", str(REPO_ROOT), "--json"],
-                capture_output=True,
-                text=True,
-                check=False,
+    def test_real_antigravity_plugin_validation(self):
+        if not agy_integration_enabled():
+            self.skipTest(
+                f"real Antigravity validation requires {AGY_INTEGRATION_ENV}=1"
             )
-            self.assertEqual(proc.returncode, 0, f"agy plugin validate failed:\n{proc.stdout}\n{proc.stderr}")
-            findings = json.loads(proc.stdout)["findings"]
-            # The repo root is also the plugin root. agy reads the contributor guide
-            # AGENTS.md as a misplaced plugin rule; it is meant for agents working here.
-            unexpected = [
-                item for item in findings
-                if item["severity"] != "note"
-                and not (item["file"] == "AGENTS.md" and item["message"].startswith("never loaded:"))
-            ]
-            self.assertEqual(unexpected, [], "agy plugin validate reported warnings or errors")
+        agy_bin = shutil.which("agy")
+        if not agy_bin:
+            self.skipTest("agy executable not found on PATH")
+        proc = subprocess.run(
+            [agy_bin, "plugin", "validate", str(REPO_ROOT), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"agy plugin validate failed:\n{proc.stdout}\n{proc.stderr}")
+        findings = json.loads(proc.stdout)["findings"]
+        # The repo root is also the plugin root. agy reads the contributor guide
+        # AGENTS.md as a misplaced plugin rule; it is meant for agents working here.
+        unexpected = [
+            item for item in findings
+            if item["severity"] != "note"
+            and not (item["file"] == "AGENTS.md" and item["message"].startswith("never loaded:"))
+        ]
+        self.assertEqual(unexpected, [], "agy plugin validate reported warnings or errors")
+
+    def test_agy_integration_opt_in_is_exact(self):
+        base_env = {
+            key: value for key, value in os.environ.items()
+            if key != AGY_INTEGRATION_ENV
+        }
+        for value in (None, "", "0", "00", "true", "TRUE", "yes", "1 ", " 1", "2"):
+            with self.subTest(value=value):
+                env = dict(base_env)
+                if value is not None:
+                    env[AGY_INTEGRATION_ENV] = value
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertFalse(agy_integration_enabled())
+        with patch.dict(os.environ, {**base_env, AGY_INTEGRATION_ENV: "1"}, clear=True):
+            self.assertTrue(agy_integration_enabled())
+
+    def test_default_integration_opt_out_skips_with_available_fake_agy(self):
+        base_env = {
+            key: value for key, value in os.environ.items()
+            if key != AGY_INTEGRATION_ENV
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / "agy_called"
+            fake_agy = root / "agy"
+            fake_agy.write_text(
+                f"#!/bin/sh\nprintf called > {shlex.quote(str(marker))}\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            for value in (None, "", "0", "true"):
+                with self.subTest(value=value):
+                    env = dict(base_env)
+                    env["PATH"] = f"{root}{os.pathsep}{base_env.get('PATH', '')}"
+                    if value is not None:
+                        env[AGY_INTEGRATION_ENV] = value
+                    target = SkillValidationTests("test_real_antigravity_plugin_validation")
+                    with patch.dict(os.environ, env, clear=True), patch(
+                        "subprocess.run",
+                        side_effect=AssertionError("real agy must not run by default"),
+                    ) as run:
+                        with self.assertRaises(unittest.SkipTest):
+                            target.test_real_antigravity_plugin_validation()
+                    run.assert_not_called()
+                    self.assertFalse(marker.exists())
+
+    def test_enabled_real_validation_uses_bounded_mocked_subprocess(self):
+        command = ["/fake/agy", "plugin", "validate", str(REPO_ROOT), "--json"]
+
+        def fake_run(argv, **kwargs):
+            self.assertEqual(argv, command)
+            self.assertEqual(
+                kwargs,
+                {
+                    "capture_output": True,
+                    "text": True,
+                    "check": False,
+                    "timeout": 30,
+                },
+            )
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"findings": []}), ""
+            )
+
+        target = SkillValidationTests("test_real_antigravity_plugin_validation")
+        with patch.dict(
+            os.environ, {AGY_INTEGRATION_ENV: "1"}, clear=False
+        ), patch("shutil.which", return_value="/fake/agy") as which, patch(
+            "subprocess.run", side_effect=fake_run
+        ) as run:
+            target.test_real_antigravity_plugin_validation()
+        which.assert_called_once_with("agy")
+        run.assert_called_once()
 
     def test_skill_frontmatter_size_budget_and_explicit_activation(self):
         self.assertTrue(SKILL_MD.is_file(), "SKILL.md must exist")
