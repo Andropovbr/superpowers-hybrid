@@ -210,6 +210,19 @@ repo).
 - A disposable HOME under `/tmp` is invisible inside the worker, because `bwrap`
   mounts a private `/tmp`. Test homes must live elsewhere.
 
+## Worker isolation audit (SH-02)
+
+- Compare both Git directory paths against the effective writable roots.
+  The OpenCode bind topology in `bin/delegate-cli` covers plain checkout
+  metadata and excludes linked metadata when the common directory is
+  outside all writable binds. Delegate Chain's fallback guard is separate.
+- Audit environment inheritance with a synthetic marker. Raw log creation
+  inherits umask. Use private evidence directories and restrictive umask
+  without relying on the harness tool permissions for log privacy.
+- The [worker isolation audit](../worker-isolation.md) distinguishes native
+  settings, tool permissions and runtime evidence. Use the existing
+  synthetic profile and adapter tests before making compatibility changes.
+
 ## SH-01: stable installation and lifecycle dogfooding
 
 Verified through implementation checkpoint `45257dd`.
