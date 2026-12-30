@@ -61,6 +61,9 @@ After `writing-plans` saves the plan:
    same harness. If neither route can meet it, pause for a human decision.
    When a route has a fallback chain, list every candidate in order and the
    `on_quota` mode. The access must be enforceable for every candidate.
+   Check Git metadata against the effective writable roots for writers,
+   including any extra directories. Record any relevant credential
+   inheritance and MCP limits using the [CLI isolation guidance](cli-contract.md#sandbox-and-isolation-caveat).
 3. Present the proposed `review_frequency` (and task groupings if `per-group`).
 4. Wait for explicit human approval before creating/starting implementation tasks.
 

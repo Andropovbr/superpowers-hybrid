@@ -1,19 +1,18 @@
 # Handoff
 
-Updated: 2026-12-29.
+Updated: 2026-12-30.
 
 ## Current work
 
-SH-01, GitHub issue #2: isolate stable installation from development worktrees.
+SH-02, GitHub issue #3, audited all four CLI worker routes and documented
+F1–F5 in [Worker isolation and credential handling](../worker-isolation.md).
+The deliverable is documentation. Runtime policy changes remain deferred
+pending compatibility review. Raw audit evidence is local under
+`superpowers-hybrid-runs/SH-02/`.
 
-- Branch: `feat/sh-01-stable-installation`.
-- Historical base: `4dc69821d238895e5cf1ccc024066618b6b6bb25`.
-- Approved implementation checkpoint:
-  `45257dd8328770b182bc946c645cb3c0382bdc4e`.
-- The implementation checkpoint is published on GitHub.
-- Main remains unchanged by SH-01.
-- OpenCode support was merged previously; all four harnesses remain supported.
-- This branch is development work, not an approved global installation.
+SH-01 was merged in PR #38 at 3550662 and issue #2 was closed. Global
+migration requires separate authorization. SH-11, issue #12, was completed
+with local audit evidence. The SH-01 sections below are historical.
 
 ## Completed stages
 
@@ -55,9 +54,9 @@ and tests match run 44. Run 45 validates the corrected README commands
 in a disposable checkout and HOME with Antigravity skipped and Git
 blocked outside the checkout. See external SH-01/45-final-acceptance/.
 
-All three issue #2 acceptance criteria verified. The consolidation commit
-containing this entry is the final checkpoint. Merge, issue closure and
-global migration each remain subject to owner authorization.
+All three issue #2 acceptance criteria were verified on checkpoint 4109d0b.
+The merged tree matches that checkpoint. See SH-01/45-final-acceptance/
+for local acceptance, merge and closure evidence.
 
 ## Important blockers and limitations
 
@@ -65,7 +64,8 @@ global migration each remain subject to owner authorization.
 - Local journal recovery covers upgrade and rollback only.
 - Serial lifecycle operations are assumed; concurrent safety is not established.
 - No proven power-loss durability or whole-installation atomicity.
-- Real synchronization of the complete Hybrid plugin is not yet verified.
+- The isolated real plugin lifecycle passed in D.5. The qualification covers
+  the tested native executable, fixture and normal-path cycle.
 - Stage C ended with 6,044 installer lines and 12,719 installer-test lines.
   Complexity and maintainability require explicit review during D.4 and E.
 - Do not remove meaningful coverage merely to reduce line counts.
@@ -121,10 +121,11 @@ The following outstanding limitations are retained from the earlier handoff.
 Technical debt and limitations (opencode):
 
 - `observed_model` is always `null` for opencode.
-- The worker has network access from `shell` in both modes.
+- The worker retains network access in both modes. Shell is exposed only in
+  workspace-write.
 - Tokens refreshed during a worker run stay in the discarded profile. A provider that
   rotates refresh tokens could then need a new login. Untested with a real OAuth
-  provider; no provider is logged in on this machine.
+  provider in the SH-02 audit.
 - The worker's `shell` sees `XDG_*` pointing into the temporary profile, so tools
   that keep config under `XDG_CONFIG_HOME` (for example `git`'s
   `~/.config/git/config`) do not see the user's files there.
@@ -134,12 +135,11 @@ Technical debt and limitations (opencode):
   an OpenAI-compatible fake. Anthropic, OpenCode Zen (`free-limit`, `go-limit`) and
   ChatGPT errors are unverified.
 - The retry cut-offs (3 for rate limits, 6 for other errors) are constants.
-- Under WSL, `delegate-cli` skips Windows executables (on drvfs mounts) and reports
-  `missing_binary` when only one exists. This machine has only the Windows `codex`, so
-  Codex workers cannot run here until the Linux build is installed.
-- In a plain checkout `.git` is inside `--cwd`, so a `workspace-write` worker can run
-  Git writes; only in a linked worktree is the Git directory read-only. This is the
-  same for the other harnesses: the controller owns Git by instruction, not by sandbox.
+- Under WSL, `delegate-cli` skips Windows executables found on drvfs.
+  A native Linux Codex executable was available when SH-02 began.
+- A plain OpenCode write checkout places Git metadata inside the writable
+  bind. In a linked worktree, verify that the Git directories remain outside
+  every writable root. Other harnesses rely on their effective native policy.
 
 Open points:
 

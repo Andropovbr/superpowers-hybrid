@@ -263,15 +263,17 @@ operation that still lacks evidence remains inconclusive.
   read-only mount; always confirm behavior with `scripts/smoke_test.py`.
 - Claude Code `read-only` is enforced by the CLI's toolset and permission mode. With
   `workspace-write`, the OS sandbox covers Bash but not the `Edit` and `Write` tools.
-- The smoke test exercises file writes in a disposable repository. Hybrid
-  implementers leave Git metadata writes to the controller.
-- opencode has no sandbox of its own. `delegate-cli` runs it inside `bwrap` in both
-  access modes, so `bwrap` is required, on a private temporary profile: no plugins,
-  MCP servers or agents from the project or the user's config are loaded, only the
-  user's provider settings and stored credentials are carried over, and opencode's
-  own directories stay read-only. Tokens refreshed during a run are not written back.
-  The worker keeps network access. Its quota detection relies on opencode's error
-  types and was verified only against an OpenAI-compatible provider.
+- The controller owns Git metadata writes. Before choosing a write route,
+  check that both Git metadata directories are outside its writable roots.
+  A plain checkout places its Git metadata inside the OpenCode write bind.
+- OpenCode delegated workers use bwrap, a private profile and standalone
+  execution. The profile suppresses project startup sources and carries over
+  trusted global provider settings and a temporary credential copy.
+  Network access is retained. Only the workspace-write agent enables shell.
+  Quota detection uses OpenCode error types, with historical validation
+  against an OpenAI-compatible provider.
+- See the [worker isolation and credential audit](docs/worker-isolation.md)
+  for route-specific OAuth and MCP boundaries and private evidence handling.
 - Timeout cleanup covers the original subprocess group. Descendants that move
   into another group or session can survive, except under opencode, whose PID
   namespace ends them.

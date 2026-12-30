@@ -31,19 +31,20 @@ Notes:
   `--cwd`, `--prompt-file`, `--output-file`, and `--log-file` are interpreted
   from the directory invoking the adapter.
 - `--timeout` takes a finite number of seconds. Use `0` to omit the time limit.
-- `claude` workers ignore user, project, and local settings, MCP servers, skills, and
-  `CLAUDE.md`. Put the project rules that the worker needs in the prompt or brief.
+- The `claude` adapter passes `--setting-sources ""` and
+  `--strict-mcp-config`. Carry the project rules in the prompt or brief
+  and verify effective startup behavior for the selected route.
 - `opencode` takes `--model provider/model`. `--effort` selects the model variant
   `provider/model#<effort>`; a variant the model does not offer fails. A `#variant`
   in `--model` cannot be combined with `--effort`.
-- `opencode` workers run on a private, temporary profile. They load no plugins, MCP
-  servers or agents: neither the project's `opencode.json` and `.opencode/` nor the
-  user's global config or `~/.claude`. From the user's own config (global files,
+- `opencode` workers use a private, temporary profile and disable project
+  config and Claude integration. From the user's global config (files,
   `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`) only the provider keys (`providers`,
   `provider`, `enabled_providers`, `disabled_providers`) are kept, and the stored
   credentials are copied into the profile. The project's `AGENTS.md` files, from the
-  repository root to `--cwd`, are passed as instructions. Workers cannot use skills,
-  MCP tools, the web, or subagents, and need `bwrap` on `PATH` in both access modes.
+  repository root to `--cwd`, are passed as instructions. The generated agent
+  excludes skill, MCP, web and subagent tools. Both modes require `bwrap` on `PATH`.
+  Global provider settings can select provider packages and stay trusted input.
   An invalid global config or a non-object `OPENCODE_CONFIG_CONTENT` is
   `invalid_args`.
 - An `opencode` run is `completed` only when its last step finished with `stop` and
@@ -180,6 +181,12 @@ Exit codes and statuses are those of `delegate-cli`.
 
 ## Sandbox and Isolation Caveat
 
+Before dispatch, check the effective writable roots, Git metadata
+placement, authentication and MCP configuration for the selected route.
+See the [worker isolation audit](../../../docs/worker-isolation.md) for
+the four-harness matrix and verification limits. Keep raw artifacts in
+a private directory and run with a restrictive umask.
+
 - `codex` applies OS-level sandboxing to model-generated commands
   (`-s read-only` / `-s workspace-write`). Confirm any other tool permissions
   and protected paths separately before advertising the route's access.
@@ -207,8 +214,8 @@ Exit codes and statuses are those of `delegate-cli`.
   The user's opencode directories stay read-only; the tools opencode downloaded
   (ripgrep, the PTY helper) are shared read-only. `workspace-write` adds `--cwd` and
   `--add-dir`; in `read-only` the worktree stays read-only. Network access stays open,
-  also for `shell`. A new PID namespace ends every process the worker started,
-  including ones that called `setsid`.
+  including for `shell` when workspace-write enables it. A new PID namespace
+  ends every process the worker started, including ones that called `setsid`.
 - The profile's database is a copy with only the credential tables. A token that
   opencode refreshes during the run is not written back, so a provider that rotates
   refresh tokens may require a new login in the user's own opencode.
