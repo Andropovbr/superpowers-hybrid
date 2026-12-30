@@ -284,3 +284,9 @@ Detailed scope, findings and limitations: `SH-01-ANTIGRAVITY.md`.
 
 Incremental dogfooding learning and residual records remain in private
 evidence. Their full consolidation and deduplication are deferred to E.
+
+SH-01 D.5 run 43 reused the D.3 isolation probes and verified the real
+lifecycle with the same native executable fingerprint. Idempotent
+reinstall returns no_op with before.status synchronized. Verify both the
+payload and unchanged local artifact identity. See run 43 results and
+probe, including validation of both retained release manifests.

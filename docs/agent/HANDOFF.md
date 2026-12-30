@@ -46,9 +46,10 @@ end-to-end lifecycle and regressions (405 installer, 559 full including
 one expected skip, zero sentinel calls). The commit containing this entry
 is the uninstall checkpoint.
 
-D.5: separate owner approval pending for real isolated administration.
-See external SH-01/42-real-qualification-proposal/plan.md.
-E: consolidate and simplify implementation, tests and documentation.
+D.5 accepted on 0db3c88. Native Antigravity completed the full isolated
+lifecycle in run 43. See external SH-01/43-real-isolated-qualification/
+results/qualification.md and qualification.sha256.
+E: consolidation pending Gate 1. See run 43 plan-stage-e.md.
 Final SH-01 acceptance, merge and global migration remain pending.
 
 ## Important blockers and limitations
