@@ -464,6 +464,7 @@ print("ok")
 
         second = self._install()
         self.assertTrue(second["release"]["reused"])
+        self.assertFalse(second["local_changed"])
         self.assertEqual(second["current"]["status"], "unchanged")
         for key in self.LINK_RELS:
             self.assertEqual(second[key]["status"], "unchanged")
@@ -475,6 +476,7 @@ print("ok")
         )
         third = self._install()
         self.assertTrue(third["release"]["reused"])
+        self.assertTrue(third["local_changed"])
         self.assertEqual(third["delegate_cli"]["status"], "linked")
         self.assertEqual(third["delegate_chain"]["status"], "linked")
         for key, rel in self.LINK_RELS.items():
@@ -489,6 +491,120 @@ print("ok")
             sorted([self.sha1, f"{self.sha1}.json"]),
         )
         self.mod.validate_release(release_dir, manifest_path, expected_commit=self.sha1)
+
+    def test_reinstall_noop_preserves_identity_and_avoids_publication_helpers(self):
+        self._install(init_config=True)
+        state_path = self.data_root / "state.json"
+        manifest_path = self.data_root / "releases" / f"{self.sha1}.json"
+        release_dir = self.data_root / "releases" / self.sha1
+        config_path = self.home / ".config" / "superpowers-hybrid" / "config.json"
+        paths = self._managed_paths()
+        state_bytes = state_path.read_bytes()
+        manifest_bytes = manifest_path.read_bytes()
+        config_bytes = config_path.read_bytes()
+        release_snapshot = snapshot_tree(release_dir)
+
+        def identity(path):
+            st = path.lstat()
+            return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+        tracked = {
+            "state": state_path,
+            "current": self.current,
+            "manifest": manifest_path,
+            "config": config_path,
+            **{f"link_{key}": path for key, path in paths.items()},
+        }
+        identities = {key: identity(path) for key, path in tracked.items()}
+        with patch.object(
+            self.mod,
+            "_publish_state",
+            side_effect=AssertionError("unexpected state publication"),
+        ), patch.object(
+            self.mod,
+            "_publish_state_bytes",
+            side_effect=AssertionError("unexpected state bytes publication"),
+        ), patch.object(
+            self.mod,
+            "_publish_symlink",
+            side_effect=AssertionError("unexpected symlink publication"),
+        ), patch.object(
+            self.mod,
+            "_publish_transaction_journal",
+            side_effect=AssertionError("unexpected journal publication"),
+        ):
+            result = self._install(init_config=True)
+
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["local_changed"])
+        self.assertTrue(result["release"]["reused"])
+        self.assertEqual(result["state"]["status"], "unchanged")
+        self.assertEqual(result["config"]["status"], "preserved_existing")
+        self.assertEqual(state_path.read_bytes(), state_bytes)
+        self.assertEqual(manifest_path.read_bytes(), manifest_bytes)
+        self.assertEqual(config_path.read_bytes(), config_bytes)
+        self.assertEqual(snapshot_tree(release_dir), release_snapshot)
+        self.assertEqual(
+            {key: identity(path) for key, path in tracked.items()},
+            identities,
+        )
+
+    def test_reinstall_repairs_missing_config_without_republishing_other_state(self):
+        self._install(init_config=True)
+        state_path = self.data_root / "state.json"
+        manifest_path = self.data_root / "releases" / f"{self.sha1}.json"
+        config_path = self.home / ".config" / "superpowers-hybrid" / "config.json"
+        paths = self._managed_paths()
+        state_bytes = state_path.read_bytes()
+        manifest_bytes = manifest_path.read_bytes()
+
+        def identity(path):
+            st = path.lstat()
+            return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+        tracked = {
+            "state": state_path,
+            "current": self.current,
+            "manifest": manifest_path,
+            **{f"link_{key}": path for key, path in paths.items()},
+        }
+        identities = {key: identity(path) for key, path in tracked.items()}
+        config_path.unlink()
+
+        with patch.object(
+            self.mod,
+            "_publish_state",
+            side_effect=AssertionError("unexpected state publication"),
+        ), patch.object(
+            self.mod,
+            "_publish_state_bytes",
+            side_effect=AssertionError("unexpected state bytes publication"),
+        ), patch.object(
+            self.mod,
+            "_publish_symlink",
+            side_effect=AssertionError("unexpected symlink publication"),
+        ), patch.object(
+            self.mod,
+            "_publish_transaction_journal",
+            side_effect=AssertionError("unexpected journal publication"),
+        ):
+            result = self._install(init_config=True)
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertTrue(result["release"]["reused"])
+        self.assertEqual(result["state"]["status"], "unchanged")
+        self.assertEqual(result["config"]["status"], "created")
+        self.assertEqual(
+            json.loads(config_path.read_text(encoding="utf-8")),
+            self.mod.DEFAULT_CONFIG,
+        )
+        self.assertEqual(state_path.read_bytes(), state_bytes)
+        self.assertEqual(manifest_path.read_bytes(), manifest_bytes)
+        self.assertEqual(
+            {key: identity(path) for key, path in tracked.items()},
+            identities,
+        )
 
     def test_different_active_release_refuses_install_and_preserves_state(self):
         self._install()
@@ -742,16 +858,8 @@ print("ok")
         )
         self.assertFalse((release_dir / "untracked.txt").exists())
 
-    def test_install_requires_skip_agy_and_rejects_invalid_commit_without_mutation(self):
+    def test_install_commit_validation_and_uninstall_skip_requirement(self):
         before = snapshot_tree(self.home)
-        with self.assertRaisesRegex(self.mod.ReleaseError, "--skip-agy"):
-            self.mod.install_all(
-                home=self.home,
-                repo_root=self.repo,
-                agy_bin=str(self.fake_agy),
-            )
-        with self.assertRaisesRegex(self.mod.ReleaseError, "--skip-agy"):
-            self._install(dry_run=True, agy_bin=str(self.fake_agy), skip_agy_plugin=False)
         with self.assertRaises(self.mod.ReleaseError):
             self._install(commit="HEAD")
         with self.assertRaises(self.mod.ReleaseError):
@@ -1642,6 +1750,11 @@ print("ok")
     def test_state_publication_failure_preserves_old_state_and_cleans_temp(self):
         self._install()
         state_path = self.data_root / "state.json"
+        replacement = {
+            "schema_version": 1,
+            "active_commit": "1" * 40,
+            "previous_commit": self.sha1,
+        }
         before = snapshot_tree(self.home)
         real_replace = os.replace
 
@@ -1654,7 +1767,7 @@ print("ok")
             with self.assertRaisesRegex(
                 OSError, "simulated state publication failure"
             ):
-                self._install()
+                self.mod._publish_state(state_path, replacement)
         self.assertEqual(snapshot_tree(self.home), before)
         leftovers = [
             path.name
@@ -1667,6 +1780,11 @@ print("ok")
         self._install()
         state_path = self.data_root / "state.json"
         state_before = state_path.read_bytes()
+        replacement = {
+            "schema_version": 1,
+            "active_commit": "1" * 40,
+            "previous_commit": self.sha1,
+        }
         real_replace = os.replace
         real_unlink = Path.unlink
 
@@ -1686,7 +1804,7 @@ print("ok")
             Path, "unlink", failing_temp_unlink
         ):
             with self.assertRaises(self.mod.ReleaseError) as ctx:
-                self._install()
+                self.mod._publish_state(state_path, replacement)
         message = str(ctx.exception)
         self.assertIn("simulated state publication failure", message)
         self.assertIn("cleanup failed", message)
@@ -1706,6 +1824,7 @@ print("ok")
         self.assertEqual(result["state"]["status"], "adopted")
         self.assertEqual(result["state"]["active_commit"], self.sha1)
         self.assertIsNone(result["state"]["previous_commit"])
+        self.assertTrue(result["local_changed"])
         self.assertEqual(
             json.loads(state_path.read_text(encoding="utf-8")),
             {
@@ -2337,6 +2456,10 @@ print("ok")
         self.assertEqual(result["release"]["commit"], sha2)
         self.assertEqual(result["release"]["status"], "valid")
         self.assertEqual(result["antigravity_plugin"]["status"], "skipped_by_flag")
+        self.assertEqual(
+            result["antigravity_plugin"]["reason"], "skipped_by_flag"
+        )
+        self.assertTrue(result["antigravity_skipped"])
         self.assertEqual(
             json.loads((self.data_root / "state.json").read_text(encoding="utf-8")),
             {
@@ -4386,6 +4509,7 @@ print("ok")
                 self.assertIn(message, result["error"])
                 self.assertIn(message, result["target"]["error"])
                 self.assertIn("Failed to materialize", result["error"])
+                self.assertIs(result["local_changed"], False)
                 self.assertEqual(snapshot_tree(self.home), before)
         self.assertNotIn("corrupt", result["error"].lower())
         self.assertEqual(result["target"]["status"], "materialization_error")
@@ -4547,28 +4671,21 @@ print("ok")
         self.assertEqual(snapshot_tree(self.home), before)
         self.assertFalse(self.agy_log.exists())
 
-    def test_switch_requires_skip_agy_and_never_invokes_agy(self):
+    def test_switch_explicit_skip_reports_skip_and_never_invokes_agy(self):
         self._install()
         sha2 = self._write_and_commit("README.txt", "v2\n", "second")
-        before = snapshot_tree(self.home)
-
-        with self.assertRaisesRegex(self.mod.ReleaseError, "--skip-agy"):
-            self.mod.upgrade_all(home=self.home, repo_root=self.repo)
-        with self.assertRaisesRegex(self.mod.ReleaseError, "--skip-agy"):
-            self.mod.upgrade_all(
-                home=self.home, repo_root=self.repo, dry_run=True
-            )
-        with self.assertRaisesRegex(self.mod.ReleaseError, "--skip-agy"):
-            self.mod.rollback_all(home=self.home, repo_root=self.repo)
-        self.assertEqual(snapshot_tree(self.home), before)
-        self.assertFalse(self.agy_log.exists())
 
         upgraded = self._upgrade(agy_bin=str(self.fake_agy))
         self.assertTrue(upgraded["ok"])
         self.assertEqual(upgraded["antigravity_plugin"]["status"], "skipped_by_flag")
+        self.assertEqual(
+            upgraded["antigravity_plugin"]["reason"], "skipped_by_flag"
+        )
+        self.assertTrue(upgraded["antigravity_skipped"])
         rolled = self._rollback(agy_bin=str(self.fake_agy))
         self.assertTrue(rolled["ok"])
         self.assertEqual(rolled["antigravity_plugin"]["status"], "skipped_by_flag")
+        self.assertEqual(rolled["antigravity_plugin"]["reason"], "skipped_by_flag")
         self.assertEqual(rolled["state"]["active_commit"], self.sha1)
         self.assertEqual(rolled["state"]["previous_commit"], sha2)
         self.assertFalse(self.agy_log.exists())
@@ -4603,22 +4720,6 @@ print("ok")
 
         self._install()
         before = snapshot_tree(self.home)
-
-        missing_skip = subprocess.run(
-            [
-                sys.executable,
-                str(INSTALL_PY),
-                "upgrade",
-                "--home",
-                str(self.home),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(missing_skip.returncode, 1)
-        self.assertIn("--skip-agy", missing_skip.stderr)
-        self.assertEqual(snapshot_tree(self.home), before)
 
         invalid_commit = subprocess.run(
             [
@@ -12848,6 +12949,31 @@ class AntigravitySubprocessTests(unittest.TestCase):
             {"status": "skipped_missing_agy", "command": ["agy", "plugin", "list"]},
         )
 
+    def test_run_agy_explicit_empty_does_not_discover_or_execute(self):
+        with patch.object(
+            self.mod.shutil,
+            "which",
+            side_effect=AssertionError("explicit empty must not discover"),
+        ) as which, patch.object(
+            self.mod.subprocess,
+            "run",
+            side_effect=AssertionError("explicit empty must not execute"),
+        ) as run:
+            result = self.mod._run_agy(
+                "",
+                ["plugin", "list", "--json"],
+                dry_run=False,
+                home=self.home,
+            )
+
+        which.assert_not_called()
+        run.assert_not_called()
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(
+            result["command"], ["", "plugin", "list", "--json"]
+        )
+        self.assertIn("empty", result["stderr"].lower())
+
     def test_run_agy_os_error_is_structured_error(self):
         command = ["/fake/agy", "plugin", "list"]
         with patch.object(
@@ -14540,6 +14666,57 @@ else:
         self.assertEqual(self.agy.calls, [])
         self.assertEqual(self._local_snapshot(), before_local)
 
+    def test_explicit_empty_agy_bin_rejected_without_discovery_or_administration(self):
+        before_local = self._local_snapshot()
+        with patch.object(
+            self.mod.shutil,
+            "which",
+            side_effect=AssertionError("explicit empty must not discover"),
+        ) as which:
+            result = self._sync(agy_bin="")
+        which.assert_not_called()
+        self._assert_required_result_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["action"], "none")
+        self.assertEqual(result["reason"], "antigravity_listing_failed")
+        self.assertEqual(result["before"]["status"], "error")
+        self.assertIsNone(result["after"])
+        self.assertFalse(result["external_mutation_attempted"])
+        initial = result["administrative"]["initial_listing"]
+        self.assertEqual(initial["status"], "error")
+        self.assertEqual(
+            initial["command"], ["", "plugin", "list", "--json"]
+        )
+        self.assertIn("empty", initial["stderr"].lower())
+        self.assertIsNone(result["administrative"]["installation"])
+        self.assertIsNone(result["administrative"]["subsequent_listing"])
+        self.assertEqual(self.agy.calls, [])
+        self.assertEqual(self._local_snapshot(), before_local)
+
+    def test_non_executable_path_agy_still_fails_standalone(self):
+        before_local = self._local_snapshot()
+        bin_dir = self.root / "isolated-bin-standalone"
+        bin_dir.mkdir()
+        agy_path = bin_dir / "agy"
+        agy_path.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        agy_path.chmod(0o600)
+        with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+            result = self._sync(agy_bin=None)
+        self._assert_required_result_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["action"], "none")
+        self.assertEqual(result["reason"], "antigravity_listing_failed")
+        self.assertEqual(result["before"]["status"], "error")
+        self.assertIsNone(result["after"])
+        self.assertFalse(result["external_mutation_attempted"])
+        initial = result["administrative"]["initial_listing"]
+        self.assertEqual(initial["status"], "error")
+        self.assertIn("not executable", initial["error"])
+        self.assertEqual(self.agy.calls, [])
+        self.assertEqual(self._local_snapshot(), before_local)
+
     def test_administrative_listing_failure_and_timeout_are_errors(self):
         for case in ("error", "timeout"):
             with self.subTest(case=case):
@@ -15202,20 +15379,13 @@ else:
                 self._sync(dry_run=(case == "dry_run"))
                 self.assertEqual(self._local_snapshot(), before)
 
-    def test_existing_lifecycle_commands_still_require_skip_flag(self):
-        for operation in (
-            self.mod.install_all,
-            self.mod.uninstall_all,
-            self.mod.upgrade_all,
-            self.mod.rollback_all,
-        ):
-            with self.subTest(operation=operation.__name__):
-                with self.assertRaises(self.mod.ReleaseError):
-                    operation(
-                        home=self.home,
-                        repo_root=self.repo,
-                        skip_agy_plugin=False,
-                    )
+    def test_uninstall_still_requires_skip_flag_and_status_skip_behavior(self):
+        with self.assertRaises(self.mod.ReleaseError):
+            self.mod.uninstall_all(
+                home=self.home,
+                repo_root=self.repo,
+                skip_agy_plugin=False,
+            )
         result = self.mod.check_status(
             home=self.home,
             repo_root=self.repo,
@@ -15282,6 +15452,2855 @@ else:
         self.assertEqual(blocked["status"], "blocked")
         self.assertEqual(blocked["reason"], "release_invalid")
         self.assertEqual(self.agy.calls, [])
+
+
+class LifecycleAgyIntegrationTests(unittest.TestCase):
+    LINK_RELS = {
+        "delegate_cli": "bin/delegate-cli",
+        "delegate_chain": "bin/delegate-chain",
+        "codex_skill": "skills/superpowers-hybrid",
+        "claude_skill": "skills/superpowers-hybrid",
+        "opencode_skill": "skills/superpowers-hybrid",
+        "opencode_reader_agent": "opencode/agents/hybrid-reader.md",
+    }
+
+    def setUp(self):
+        self._real_run = subprocess.run
+        self.mod = load_installer()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self._git("init", "-q")
+        self._git("config", "user.email", "worker@example.invalid")
+        self._git("config", "user.name", "Worker")
+        copy_real_release_files(self.repo)
+        (self.repo / "README.txt").write_text("v1\n", encoding="utf-8")
+        self.sha1 = self._commit_all("initial")
+        self.data_root = (
+            self.home / ".local" / "share" / "superpowers-hybrid"
+        )
+        self.plugin_dir = (
+            self.home.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        self.agy = StatefulAgyAdministration(self.plugin_dir)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    def _commit_all(self, message):
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", message)
+        return self._git("rev-parse", "HEAD").strip()
+
+    def _write_and_commit(self, rel, content, message):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return self._commit_all(message)
+
+    @staticmethod
+    def _remove_path(path):
+        if not os.path.lexists(path):
+            return
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+    def _copy_release_to(self, data_root, commit, destination):
+        self._remove_path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(data_root / "releases" / commit, destination)
+
+    def _prepare_local_home(self, name, *, plugin="synchronized"):
+        home = self.root / name
+        home.mkdir()
+        result = self.mod.install_all(
+            home=home,
+            repo_root=self.repo,
+            commit=self.sha1,
+            skip_agy_plugin=True,
+        )
+        self.assertTrue(result["ok"])
+        data_root = home / ".local" / "share" / "superpowers-hybrid"
+        plugin_dir = (
+            home.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        fixture = StatefulAgyAdministration(plugin_dir)
+        if plugin == "synchronized":
+            self._copy_release_to(data_root, self.sha1, plugin_dir)
+        return home, data_root, plugin_dir, fixture
+
+    def _managed_specs(self, home):
+        targets = self.mod._targets(home, None, home / ".config")
+        return self.mod._managed_links(
+            targets,
+            data_root=home / ".local" / "share" / "superpowers-hybrid",
+            repo_root=self.repo,
+        )
+
+    def _managed_paths(self, home):
+        return {
+            spec["key"]: Path(spec["path"])
+            for spec in self._managed_specs(home)
+        }
+
+    def _local_snapshot(self, home, data_root):
+        specs = self._managed_specs(home)
+        return (
+            snapshot_tree(data_root),
+            {
+                spec["key"]: self.mod._inspect_path(Path(spec["path"]))
+                for spec in specs
+            },
+        )
+
+    def _admin_runner(self, fixture=None, admin=None):
+        fixture = self.agy if fixture is None else fixture
+
+        def runner(argv, **run_kwargs):
+            args = list(argv)
+            if args and args[0] == "git":
+                return self._real_run(argv, **run_kwargs)
+            if admin is not None:
+                return admin(args, **run_kwargs)
+            return fixture.run(args, **run_kwargs)
+
+        return runner
+
+    def _lifecycle(
+        self,
+        command,
+        *,
+        agy=None,
+        admin=None,
+        which=None,
+        **kwargs,
+    ):
+        kwargs.setdefault("home", self.home)
+        kwargs.setdefault("repo_root", self.repo)
+        kwargs.setdefault("agy_bin", "/fake/agy")
+        runner = self._admin_runner(agy, admin)
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(self.mod.subprocess, "run", side_effect=runner)
+            )
+            if which is not None:
+                stack.enter_context(
+                    patch.object(
+                        self.mod.shutil, "which", side_effect=which
+                    )
+                )
+            return getattr(self.mod, f"{command}_all")(**kwargs)
+
+    def _run_cli(self, argv, *, agy=None, admin=None, which=None):
+        runner = self._admin_runner(agy, admin)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(self.mod, "REPO_ROOT", self.repo))
+            stack.enter_context(
+                patch.object(self.mod.subprocess, "run", side_effect=runner)
+            )
+            if which is not None:
+                stack.enter_context(
+                    patch.object(
+                        self.mod.shutil, "which", side_effect=which
+                    )
+                )
+            out = stack.enter_context(patch("sys.stdout", new=io.StringIO()))
+            err = stack.enter_context(patch("sys.stderr", new=io.StringIO()))
+            code = self.mod.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def _forbid_admin(args, **kwargs):
+        raise AssertionError(
+            f"unexpected administrative subprocess: {args!r}"
+        )
+
+    def _assert_lifecycle_fields(self, result):
+        for key in (
+            "ok",
+            "local_ok",
+            "local_changed",
+            "active_commit",
+            "antigravity_plugin",
+            "antigravity_mutation_attempted",
+            "antigravity_skipped",
+            "antigravity_optional_absence",
+        ):
+            self.assertIn(key, result)
+        agy = result["antigravity_plugin"]
+        for key in (
+            "ok",
+            "status",
+            "action",
+            "reason",
+            "active_commit",
+            "local_changed",
+            "external_mutation_attempted",
+            "before",
+            "after",
+            "release",
+            "administrative",
+        ):
+            self.assertIn(key, agy)
+        self.assertEqual(
+            set(agy["administrative"]),
+            {"initial_listing", "installation", "subsequent_listing"},
+        )
+        self.assertFalse(agy["local_changed"])
+
+    @staticmethod
+    def _verbs(fixture):
+        return [call[0][2] for call in fixture.calls]
+
+    def _publish_pending_journal(self, data_root, other="1" * 40):
+        state_path = data_root / "state.json"
+        before = state_path.read_bytes()
+        after = self.mod._serialize_state(
+            {
+                "schema_version": 1,
+                "active_commit": other,
+                "previous_commit": self.sha1,
+            },
+            state_path,
+        )
+        journal = self.mod._build_transaction_journal(
+            "upgrade",
+            f"releases/{self.sha1}",
+            before,
+            f"releases/{other}",
+            after,
+            path=data_root / "transaction.json",
+        )
+        self.mod._publish_transaction_journal(data_root, journal)
+        return data_root / "transaction.json"
+
+    def test_fresh_install_synchronizes_absent_plugin_after_local_completion(self):
+        home = self.root / "home-fresh"
+        home.mkdir()
+        data_root = home / ".local" / "share" / "superpowers-hybrid"
+        fixture = StatefulAgyAdministration(
+            home.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        seen = []
+
+        def admin(args, **kwargs):
+            seen.append(list(args))
+            if len(seen) == 1:
+                state = json.loads(
+                    (data_root / "state.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(state["active_commit"], self.sha1)
+                self.assertEqual(
+                    os.readlink(data_root / "current"),
+                    f"releases/{self.sha1}",
+                )
+                self.assertFalse((data_root / "transaction.json").exists())
+            return fixture.run(args, **kwargs)
+
+        result = self._lifecycle(
+            "install", home=home, agy=fixture, admin=admin
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertFalse(result["antigravity_skipped"])
+        self.assertFalse(result["antigravity_optional_absence"])
+        self.assertTrue(result["antigravity_mutation_attempted"])
+        agy = result["antigravity_plugin"]
+        self.assertEqual(agy["status"], "synchronized")
+        self.assertEqual(agy["action"], "install")
+        self.assertEqual(agy["before"]["status"], "not_installed")
+        self.assertEqual(agy["after"]["status"], "synchronized")
+        self.assertEqual(
+            self._verbs(fixture), ["list", "install", "list"]
+        )
+        self.assertEqual(
+            fixture.calls[1][0][3],
+            str(data_root / "releases" / self.sha1),
+        )
+        self.assertEqual(
+            (fixture.plugin_dir / "plugin.json").read_bytes(),
+            (data_root / "releases" / self.sha1 / "plugin.json").read_bytes(),
+        )
+        self.assertEqual(len(seen), 3)
+
+    def test_legacy_install_migrates_and_synchronizes(self):
+        home = self.root / "home-legacy"
+        home.mkdir()
+        data_root = home / ".local" / "share" / "superpowers-hybrid"
+        paths = self._managed_paths(home)
+        for key, rel in self.LINK_RELS.items():
+            link = paths[key]
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to((self.repo / rel).resolve())
+        fixture = StatefulAgyAdministration(
+            home.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        result = self._lifecycle(
+            "install", home=home, agy=fixture
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertEqual(
+            json.loads(
+                (data_root / "state.json").read_text(encoding="utf-8")
+            ),
+            {
+                "schema_version": 1,
+                "active_commit": self.sha1,
+                "previous_commit": None,
+            },
+        )
+        for key, rel in self.LINK_RELS.items():
+            self.assertEqual(
+                os.readlink(paths[key]),
+                str(data_root / "current" / rel),
+            )
+        agy = result["antigravity_plugin"]
+        self.assertEqual(agy["status"], "synchronized")
+        self.assertEqual(agy["action"], "install")
+        self.assertEqual(
+            agy["administrative"]["installation"]["command"][3],
+            str(data_root / "releases" / self.sha1),
+        )
+
+    def test_reinstall_active_release_synchronized_is_local_noop(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-reinstall"
+        )
+        before_local = self._local_snapshot(home, data_root)
+        before_state = (data_root / "state.json").read_bytes()
+        result = self._lifecycle("install", home=home, agy=fixture)
+        self._assert_lifecycle_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertFalse(result["local_changed"])
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertTrue(result["release"]["reused"])
+        self.assertEqual(result["state"]["status"], "unchanged")
+        agy = result["antigravity_plugin"]
+        self.assertTrue(agy["ok"])
+        self.assertEqual(agy["status"], "no_op")
+        self.assertEqual(agy["action"], "none")
+        self.assertEqual(agy["before"]["status"], "synchronized")
+        self.assertIsNone(agy["after"])
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        self.assertEqual(self._verbs(fixture), ["list"])
+        self.assertEqual(self._local_snapshot(home, data_root), before_local)
+        self.assertEqual((data_root / "state.json").read_bytes(), before_state)
+
+    def test_upgrade_synchronizes_new_release_after_local_completion(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-upgrade"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        seen = []
+
+        def admin(args, **kwargs):
+            if not seen:
+                self.assertEqual(
+                    json.loads(
+                        (data_root / "state.json").read_text(encoding="utf-8")
+                    )["active_commit"],
+                    sha2,
+                )
+                self.assertEqual(
+                    os.readlink(data_root / "current"), f"releases/{sha2}"
+                )
+                self.assertFalse((data_root / "transaction.json").exists())
+            seen.append(list(args))
+            return fixture.run(args, **kwargs)
+
+        result = self._lifecycle(
+            "upgrade", home=home, agy=fixture, admin=admin, commit=sha2
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertEqual(result["active_commit"], sha2)
+        self.assertEqual(result["state"]["active_commit"], sha2)
+        self.assertEqual(result["state"]["previous_commit"], self.sha1)
+        self.assertEqual(result["current"]["target"], f"releases/{sha2}")
+        self.assertFalse((data_root / "transaction.json").exists())
+        agy = result["antigravity_plugin"]
+        self.assertEqual(agy["status"], "synchronized")
+        self.assertEqual(agy["action"], "replace")
+        self.assertEqual(agy["before"]["status"], "out_of_sync")
+        self.assertEqual(agy["before"]["identity"], "verified")
+        self.assertEqual(agy["after"]["status"], "synchronized")
+        self.assertEqual(self._verbs(fixture), ["list", "install", "list"])
+        self.assertEqual(
+            fixture.calls[1][0][3],
+            str(data_root / "releases" / sha2),
+        )
+        self.assertEqual(
+            (plugin_dir / "README.txt").read_text(encoding="utf-8"), "v2\n"
+        )
+        self.assertEqual(len(seen), 3)
+
+    def test_rollback_synchronizes_restored_release_after_local_completion(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-rollback"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        upgraded = self._lifecycle(
+            "upgrade",
+            home=home,
+            agy=fixture,
+            commit=sha2,
+            skip_agy_plugin=True,
+        )
+        self.assertTrue(upgraded["ok"])
+        self._copy_release_to(data_root, sha2, plugin_dir)
+        seen = []
+
+        def admin(args, **kwargs):
+            if not seen:
+                self.assertEqual(
+                    json.loads(
+                        (data_root / "state.json").read_text(encoding="utf-8")
+                    )["active_commit"],
+                    self.sha1,
+                )
+                self.assertEqual(
+                    os.readlink(data_root / "current"),
+                    f"releases/{self.sha1}",
+                )
+                self.assertFalse((data_root / "transaction.json").exists())
+            seen.append(list(args))
+            return fixture.run(args, **kwargs)
+
+        result = self._lifecycle(
+            "rollback", home=home, agy=fixture, admin=admin
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertEqual(result["state"]["active_commit"], self.sha1)
+        self.assertEqual(result["state"]["previous_commit"], sha2)
+        self.assertFalse((data_root / "transaction.json").exists())
+        agy = result["antigravity_plugin"]
+        self.assertEqual(agy["status"], "synchronized")
+        self.assertEqual(agy["action"], "replace")
+        self.assertEqual(agy["before"]["status"], "out_of_sync")
+        self.assertEqual(agy["after"]["status"], "synchronized")
+        self.assertEqual(
+            fixture.calls[1][0][3],
+            str(data_root / "releases" / self.sha1),
+        )
+        self.assertEqual(
+            (plugin_dir / "README.txt").read_text(encoding="utf-8"), "v1\n"
+        )
+        self.assertEqual(len(seen), 3)
+
+    def test_upgrade_to_active_release_repairs_plugin_without_local_rewrite(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-upgrade-active"
+        )
+        (plugin_dir / "plugin.json").write_text(
+            "divergent\n", encoding="utf-8"
+        )
+        before_state = (data_root / "state.json").read_bytes()
+        before_current = os.readlink(data_root / "current")
+        result = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=self.sha1
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertFalse(result["local_changed"])
+        self.assertTrue(result["no_op"])
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertEqual((data_root / "state.json").read_bytes(), before_state)
+        self.assertEqual(os.readlink(data_root / "current"), before_current)
+        self.assertEqual(result["state"]["status"], "unchanged")
+        agy = result["antigravity_plugin"]
+        self.assertEqual(agy["status"], "synchronized")
+        self.assertEqual(agy["action"], "replace")
+        self.assertEqual(agy["before"]["status"], "out_of_sync")
+        self.assertEqual(agy["after"]["status"], "synchronized")
+
+    def test_explicit_rollback_to_active_release_repairs_plugin_without_local_rewrite(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-rollback-active"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        upgraded = self._lifecycle(
+            "upgrade",
+            home=home,
+            agy=fixture,
+            commit=sha2,
+            skip_agy_plugin=True,
+        )
+        self.assertTrue(upgraded["ok"])
+        self._remove_path(home.resolve() / ".gemini")
+        before_state = (data_root / "state.json").read_bytes()
+        before_current = os.readlink(data_root / "current")
+        result = self._lifecycle(
+            "rollback", home=home, agy=fixture, commit=sha2
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertFalse(result["local_changed"])
+        self.assertTrue(result["no_op"])
+        self.assertEqual(result["active_commit"], sha2)
+        self.assertEqual((data_root / "state.json").read_bytes(), before_state)
+        self.assertEqual(os.readlink(data_root / "current"), before_current)
+        agy = result["antigravity_plugin"]
+        self.assertEqual(agy["status"], "synchronized")
+        self.assertEqual(agy["action"], "install")
+        self.assertEqual(agy["before"]["status"], "not_installed")
+        self.assertEqual(agy["after"]["status"], "synchronized")
+        self.assertEqual(
+            fixture.calls[1][0][3],
+            str(data_root / "releases" / sha2),
+        )
+
+    def test_administrative_state_matrix_after_local_completion(self):
+        for case in (
+            "synchronized",
+            "out_of_sync",
+            "disabled",
+            "unverified_identity",
+            "ambiguous_listing",
+            "invalid_listing",
+        ):
+            with self.subTest(case=case):
+                home, data_root, plugin_dir, fixture = (
+                    self._prepare_local_home(
+                        f"home-matrix-{case}", plugin=None
+                    )
+                )
+                plugin_before = snapshot_tree(plugin_dir)
+                local_before = self._local_snapshot(home, data_root)
+                if case in (
+                    "synchronized",
+                    "out_of_sync",
+                    "disabled",
+                ):
+                    self._copy_release_to(
+                        data_root, self.sha1, plugin_dir
+                    )
+                    plugin_before = snapshot_tree(plugin_dir)
+                if case == "out_of_sync":
+                    (plugin_dir / "plugin.json").write_text(
+                        "changed\n", encoding="utf-8"
+                    )
+                    plugin_before = snapshot_tree(plugin_dir)
+                elif case == "disabled":
+                    fixture.enabled = False
+                elif case == "unverified_identity":
+                    fixture.entries_override = [
+                        fixture.entry(source="other")
+                    ]
+                elif case == "ambiguous_listing":
+                    fixture.entries_override = [
+                        fixture.entry(),
+                        fixture.entry(),
+                    ]
+                elif case == "invalid_listing":
+                    fixture.fail_next_list(
+                        exit_code=0, stdout="{invalid", stderr=""
+                    )
+                result = self._lifecycle(
+                    "install", home=home, agy=fixture
+                )
+                self._assert_lifecycle_fields(result)
+                self.assertTrue(result["local_ok"])
+                self.assertFalse(result["local_changed"])
+                self.assertEqual(result["active_commit"], self.sha1)
+                agy = result["antigravity_plugin"]
+                if case == "synchronized":
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(agy["status"], "no_op")
+                    self.assertEqual(agy["action"], "none")
+                    self.assertEqual(agy["before"]["status"], "synchronized")
+                    self.assertIsNone(agy["after"])
+                    self.assertFalse(result["antigravity_mutation_attempted"])
+                    self.assertEqual(self._verbs(fixture), ["list"])
+                elif case == "out_of_sync":
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(agy["status"], "synchronized")
+                    self.assertEqual(agy["action"], "replace")
+                    self.assertEqual(agy["before"]["status"], "out_of_sync")
+                    self.assertEqual(agy["before"]["identity"], "verified")
+                    self.assertEqual(agy["after"]["status"], "synchronized")
+                    self.assertTrue(result["antigravity_mutation_attempted"])
+                    self.assertEqual(
+                        self._verbs(fixture), ["list", "install", "list"]
+                    )
+                    self.assertEqual(
+                        (plugin_dir / "plugin.json").read_bytes(),
+                        (
+                            data_root
+                            / "releases"
+                            / self.sha1
+                            / "plugin.json"
+                        ).read_bytes(),
+                    )
+                elif case == "disabled":
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(agy["status"], "blocked")
+                    self.assertEqual(agy["action"], "none")
+                    self.assertEqual(agy["reason"], "plugin_disabled")
+                    self.assertEqual(agy["before"]["status"], "disabled")
+                    self.assertEqual(agy["before"]["enabled"], False)
+                    self.assertFalse(result["antigravity_mutation_attempted"])
+                    self.assertEqual(self._verbs(fixture), ["list"])
+                    self.assertFalse(fixture.enabled)
+                    self.assertEqual(
+                        snapshot_tree(plugin_dir), plugin_before
+                    )
+                else:
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(agy["status"], "blocked")
+                    self.assertEqual(agy["action"], "none")
+                    self.assertEqual(agy["reason"], "plugin_unverified")
+                    self.assertFalse(result["antigravity_mutation_attempted"])
+                    self.assertEqual(self._verbs(fixture), ["list"])
+                    self.assertEqual(
+                        snapshot_tree(plugin_dir), plugin_before
+                    )
+                self.assertEqual(
+                    self._local_snapshot(home, data_root), local_before
+                )
+
+    def test_default_absent_executable_is_nonfatal_for_all_lifecycle_commands(self):
+        for command in ("install", "upgrade", "rollback"):
+            with self.subTest(command=command):
+                home, data_root, _plugin, fixture = (
+                    self._prepare_local_home(f"home-absent-{command}")
+                )
+                before_local = self._local_snapshot(home, data_root)
+                which_calls = []
+
+                def which(name):
+                    which_calls.append(name)
+                    return None
+
+                result = self._lifecycle(
+                    command,
+                    home=home,
+                    agy=fixture,
+                    agy_bin=None,
+                    which=which,
+                    admin=self._forbid_admin,
+                    commit=self.sha1,
+                )
+                self._assert_lifecycle_fields(result)
+                self.assertTrue(result["ok"])
+                self.assertTrue(result["local_ok"])
+                self.assertFalse(result["local_changed"])
+                self.assertEqual(result["active_commit"], self.sha1)
+                self.assertTrue(result["antigravity_optional_absence"])
+                self.assertFalse(result["antigravity_mutation_attempted"])
+                self.assertFalse(result["antigravity_skipped"])
+                agy = result["antigravity_plugin"]
+                self.assertFalse(agy["ok"])
+                self.assertEqual(agy["status"], "unavailable")
+                self.assertEqual(agy["action"], "none")
+                self.assertEqual(agy["reason"], "antigravity_unavailable")
+                self.assertEqual(agy["before"]["status"], "unavailable")
+                self.assertIsNone(agy["after"])
+                admin = agy["administrative"]
+                self.assertEqual(
+                    admin["initial_listing"],
+                    {
+                        "status": "skipped_missing_agy",
+                        "command": ["agy", "plugin", "list", "--json"],
+                    },
+                )
+                self.assertIsNone(admin["installation"])
+                self.assertIsNone(admin["subsequent_listing"])
+                self.assertEqual(which_calls, ["agy"])
+                self.assertEqual(fixture.calls, [])
+                self.assertEqual(
+                    self._local_snapshot(home, data_root), before_local
+                )
+
+    def test_non_executable_path_agy_is_not_positive_absence(self):
+        for command in ("install", "upgrade"):
+            with self.subTest(command=command):
+                home, data_root, _plugin, fixture = (
+                    self._prepare_local_home(f"home-nonexec-{command}")
+                )
+                bin_dir = self.root / f"isolated-bin-nonexec-{command}"
+                bin_dir.mkdir()
+                (bin_dir / "git").symlink_to(shutil.which("git"))
+                agy_path = bin_dir / "agy"
+                agy_path.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+                agy_path.chmod(0o600)
+                before_local = self._local_snapshot(home, data_root)
+                before_state = (data_root / "state.json").read_bytes()
+                before_current = os.readlink(data_root / "current")
+                with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                    result = self._lifecycle(
+                        command,
+                        home=home,
+                        agy=fixture,
+                        agy_bin=None,
+                        admin=self._forbid_admin,
+                        commit=self.sha1,
+                    )
+                self._assert_lifecycle_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["local_ok"])
+                self.assertFalse(result["local_changed"])
+                self.assertFalse(result["antigravity_optional_absence"])
+                self.assertFalse(result["antigravity_mutation_attempted"])
+                self.assertEqual(fixture.calls, [])
+                agy = result["antigravity_plugin"]
+                self.assertFalse(agy["ok"])
+                self.assertEqual(agy["status"], "error")
+                self.assertEqual(agy["action"], "none")
+                self.assertEqual(agy["reason"], "antigravity_listing_failed")
+                self.assertEqual(agy["before"]["status"], "error")
+                self.assertIsNone(agy["after"])
+                initial = agy["administrative"]["initial_listing"]
+                self.assertEqual(initial["status"], "error")
+                self.assertIn("not executable", initial["error"])
+                self.assertEqual(
+                    initial["command"], ["agy", "plugin", "list", "--json"]
+                )
+                self.assertIsNone(agy["administrative"]["installation"])
+                self.assertIsNone(agy["administrative"]["subsequent_listing"])
+                self.assertEqual((data_root / "state.json").read_bytes(), before_state)
+                self.assertEqual(os.readlink(data_root / "current"), before_current)
+                self.assertEqual(
+                    self._local_snapshot(home, data_root), before_local
+                )
+
+    def test_isolated_empty_path_is_positive_absence_without_invocation(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-empty-path-absence"
+        )
+        bin_dir = self.root / "isolated-bin-empty"
+        bin_dir.mkdir()
+        (bin_dir / "git").symlink_to(shutil.which("git"))
+        before_local = self._local_snapshot(home, data_root)
+        with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                agy_bin=None,
+                admin=self._forbid_admin,
+                commit=self.sha1,
+            )
+        self._assert_lifecycle_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertFalse(result["local_changed"])
+        self.assertTrue(result["antigravity_optional_absence"])
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        self.assertEqual(fixture.calls, [])
+        agy = result["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "unavailable")
+        self.assertEqual(agy["reason"], "antigravity_unavailable")
+        self.assertEqual(
+            agy["administrative"]["initial_listing"],
+            {
+                "status": "skipped_missing_agy",
+                "command": ["agy", "plugin", "list", "--json"],
+            },
+        )
+        self.assertIsNone(agy["administrative"]["installation"])
+        self.assertEqual(
+            self._local_snapshot(home, data_root), before_local
+        )
+
+    def test_explicit_invalid_executable_is_administrative_failure(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-explicit-invalid"
+        )
+        before_local = self._local_snapshot(home, data_root)
+        calls = []
+
+        def admin(args, **kwargs):
+            calls.append(list(args))
+            raise FileNotFoundError("simulated missing explicit executable")
+
+        result = self._lifecycle(
+            "install",
+            home=home,
+            agy=fixture,
+            agy_bin="/explicit/missing/agy",
+            admin=admin,
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertFalse(result["antigravity_optional_absence"])
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        agy = result["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["action"], "none")
+        self.assertEqual(agy["reason"], "antigravity_listing_failed")
+        self.assertEqual(agy["before"]["status"], "error")
+        self.assertIsNone(agy["after"])
+        raw = agy["administrative"]["initial_listing"]
+        self.assertEqual(raw["status"], "error")
+        self.assertEqual(
+            raw["command"], ["/explicit/missing/agy", "plugin", "list", "--json"]
+        )
+        self.assertIn("simulated missing explicit executable", raw["stderr"])
+        self.assertIsNone(agy["administrative"]["installation"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(fixture.calls, [])
+        self.assertEqual(self._local_snapshot(home, data_root), before_local)
+
+    def test_explicit_empty_agy_bin_lifecycle_rejected_without_discovery_or_administration(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-explicit-empty"
+        )
+        before_local = self._local_snapshot(home, data_root)
+        which_calls = []
+
+        def which(name):
+            which_calls.append(name)
+            return "/fake/agy"
+
+        result = self._lifecycle(
+            "upgrade",
+            home=home,
+            agy=fixture,
+            agy_bin="",
+            which=which,
+            commit=self.sha1,
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertFalse(result["local_changed"])
+        self.assertFalse(result["antigravity_optional_absence"])
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        self.assertEqual(which_calls, [])
+        self.assertEqual(fixture.calls, [])
+        agy = result["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["action"], "none")
+        self.assertEqual(agy["reason"], "antigravity_listing_failed")
+        self.assertEqual(agy["before"]["status"], "error")
+        self.assertIsNone(agy["after"])
+        initial = agy["administrative"]["initial_listing"]
+        self.assertEqual(initial["status"], "error")
+        self.assertEqual(
+            initial["command"], ["", "plugin", "list", "--json"]
+        )
+        self.assertIn("empty", initial["stderr"].lower())
+        self.assertIsNone(agy["administrative"]["installation"])
+        self.assertIsNone(agy["administrative"]["subsequent_listing"])
+        self.assertEqual(
+            self._local_snapshot(home, data_root), before_local
+        )
+
+    def test_cli_empty_agy_bin_rejected_without_discovery_or_administration(self):
+        for command in ("sync-agy", "install"):
+            with self.subTest(command=command):
+                home, data_root, _plugin, fixture = self._prepare_local_home(
+                    f"home-cli-explicit-empty-{command}"
+                )
+                before_local = self._local_snapshot(home, data_root)
+                which_calls = []
+
+                def which(name):
+                    which_calls.append(name)
+                    return "/fake/agy"
+
+                argv = [
+                    command,
+                    "--home",
+                    str(home),
+                    "--agy-bin",
+                    "",
+                ]
+                code, out, err = self._run_cli(
+                    argv, agy=fixture, which=which
+                )
+                self.assertEqual(err, "")
+                self.assertEqual(code, 1)
+                payload = json.loads(out)
+                self.assertFalse(payload["ok"])
+                if command == "sync-agy":
+                    self.assertFalse(
+                        payload["external_mutation_attempted"]
+                    )
+                    agy = payload
+                else:
+                    self.assertFalse(
+                        payload["antigravity_optional_absence"]
+                    )
+                    self.assertFalse(
+                        payload["antigravity_mutation_attempted"]
+                    )
+                    agy = payload["antigravity_plugin"]
+                self.assertFalse(agy["ok"])
+                self.assertEqual(agy["status"], "error")
+                self.assertEqual(agy["action"], "none")
+                self.assertEqual(
+                    agy["reason"], "antigravity_listing_failed"
+                )
+                self.assertEqual(agy["before"]["status"], "error")
+                self.assertIsNone(agy["after"])
+                initial = agy["administrative"]["initial_listing"]
+                self.assertEqual(initial["status"], "error")
+                self.assertEqual(
+                    initial["command"], ["", "plugin", "list", "--json"]
+                )
+                self.assertIn("empty", initial["stderr"].lower())
+                self.assertIsNone(agy["administrative"]["installation"])
+                self.assertIsNone(
+                    agy["administrative"]["subsequent_listing"]
+                )
+                self.assertEqual(which_calls, [])
+                self.assertEqual(fixture.calls, [])
+                if command == "sync-agy":
+                    self.assertEqual(
+                        self._local_snapshot(home, data_root),
+                        before_local,
+                    )
+                else:
+                    self.assertTrue(payload["local_ok"])
+                    data = json.loads(
+                        (data_root / "state.json").read_text(
+                            encoding="utf-8"
+                        )
+                    )
+                    self.assertEqual(data["active_commit"], self.sha1)
+
+    def test_found_but_unstartable_executable_is_not_optional_absence(self):
+        for label, error in (
+            ("not_found", FileNotFoundError("cannot start")),
+            ("permission", PermissionError("permission denied")),
+            ("os_error", OSError("exec format error")),
+        ):
+            with self.subTest(case=label):
+                home, data_root, _plugin, fixture = (
+                    self._prepare_local_home(f"home-start-{label}")
+                )
+                before_local = self._local_snapshot(home, data_root)
+                admin_calls = []
+
+                def admin(args, **kwargs):
+                    admin_calls.append(list(args))
+                    raise error
+
+                result = self._lifecycle(
+                    "install",
+                    home=home,
+                    agy=fixture,
+                    agy_bin=None,
+                    which=lambda name: "/resolved/agy",
+                    admin=admin,
+                )
+                self._assert_lifecycle_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["local_ok"])
+                self.assertFalse(result["antigravity_optional_absence"])
+                self.assertFalse(result["antigravity_mutation_attempted"])
+                agy = result["antigravity_plugin"]
+                self.assertEqual(agy["status"], "error")
+                self.assertEqual(agy["reason"], "antigravity_listing_failed")
+                self.assertEqual(agy["before"]["status"], "error")
+                raw = agy["administrative"]["initial_listing"]
+                self.assertEqual(raw["status"], "error")
+                self.assertNotEqual(raw["status"], "skipped_missing_agy")
+                self.assertEqual(len(admin_calls), 1)
+                self.assertEqual(fixture.calls, [])
+                self.assertEqual(
+                    self._local_snapshot(home, data_root), before_local
+                )
+
+    def test_local_failure_blocks_all_administrative_calls(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-local-fail"
+        )
+        before_local = self._local_snapshot(home, data_root)
+        self._write_and_commit("README.txt", "v2\n", "second")
+        with self.assertRaisesRegex(self.mod.ReleaseError, "active"):
+            self._lifecycle(
+                "install",
+                home=home,
+                agy=fixture,
+                admin=self._forbid_admin,
+            )
+        self.assertEqual(fixture.calls, [])
+        self.assertEqual(self._local_snapshot(home, data_root), before_local)
+
+        home2, data_root2, _plugin2, fixture2 = self._prepare_local_home(
+            "home-local-fail-upgrade"
+        )
+        (data_root2 / "state.json").write_text("{invalid\n", encoding="utf-8")
+        before2 = self._local_snapshot(home2, data_root2)
+        result = self._lifecycle(
+            "upgrade",
+            home=home2,
+            agy=fixture2,
+            admin=self._forbid_admin,
+            commit=self.sha1,
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertFalse(result["local_changed"])
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        self.assertFalse(result["antigravity_skipped"])
+        self.assertFalse(result["antigravity_optional_absence"])
+        self.assertEqual(result["antigravity_plugin"]["status"], "not_attempted")
+        self.assertEqual(result["antigravity_plugin"]["reason"], "local_failure")
+        self.assertIsNone(
+            result["antigravity_plugin"]["administrative"]["initial_listing"]
+        )
+        self.assertEqual(fixture2.calls, [])
+        self.assertEqual(
+            self._local_snapshot(home2, data_root2), before2
+        )
+
+    def test_pending_and_invalid_journal_block_all_commands_without_administrative_calls(self):
+        for journal_case in ("pending", "invalid"):
+            for command in ("install", "upgrade", "rollback"):
+                with self.subTest(journal=journal_case, command=command):
+                    home, data_root, _plugin, fixture = (
+                        self._prepare_local_home(
+                            f"home-journal-{journal_case}-{command}"
+                        )
+                    )
+                    journal_path = data_root / "transaction.json"
+                    if journal_case == "pending":
+                        self._publish_pending_journal(data_root)
+                    else:
+                        journal_path.write_text(
+                            "{invalid\n", encoding="utf-8"
+                        )
+                    before = self._local_snapshot(home, data_root)
+                    result = self._lifecycle(
+                        command,
+                        home=home,
+                        agy=fixture,
+                        admin=self._forbid_admin,
+                        commit=self.sha1,
+                    )
+                    self._assert_lifecycle_fields(result)
+                    self.assertFalse(result["ok"])
+                    self.assertFalse(result["local_ok"])
+                    self.assertFalse(result["local_changed"])
+                    self.assertTrue(result["transaction"]["blocked"])
+                    self.assertEqual(
+                        result["antigravity_plugin"]["status"],
+                        "not_attempted",
+                    )
+                    self.assertEqual(
+                        result["antigravity_plugin"]["reason"],
+                        "local_failure",
+                    )
+                    self.assertFalse(
+                        result["antigravity_mutation_attempted"]
+                    )
+                    self.assertEqual(fixture.calls, [])
+                    self.assertEqual(
+                        self._local_snapshot(home, data_root), before
+                    )
+
+    def test_administrative_error_after_local_success_preserves_local_history(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-admin-error"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        plugin_before = snapshot_tree(plugin_dir)
+        fixture.fail_next_list(
+            exit_code=3, stdout="list-out", stderr="list-err"
+        )
+        result = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=sha2
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertEqual(result["active_commit"], sha2)
+        self.assertEqual(
+            json.loads(
+                (data_root / "state.json").read_text(encoding="utf-8")
+            ),
+            {
+                "schema_version": 1,
+                "active_commit": sha2,
+                "previous_commit": self.sha1,
+            },
+        )
+        self.assertEqual(
+            os.readlink(data_root / "current"), f"releases/{sha2}"
+        )
+        self.assertFalse((data_root / "transaction.json").exists())
+        self.assertTrue((data_root / "releases" / sha2).is_dir())
+        self.assertTrue(
+            (data_root / "releases" / f"{sha2}.json").is_file()
+        )
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        agy = result["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["action"], "none")
+        self.assertEqual(agy["reason"], "antigravity_listing_failed")
+        raw = agy["administrative"]["initial_listing"]
+        self.assertEqual(raw["status"], "error")
+        self.assertEqual(raw["exit_code"], 3)
+        self.assertEqual(raw["stdout"], "list-out")
+        self.assertEqual(raw["stderr"], "list-err")
+        self.assertIsNone(agy["administrative"]["installation"])
+        self.assertEqual(self._verbs(fixture), ["list"])
+        self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+
+    def test_administrative_timeout_after_local_success_preserves_local_history(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-admin-timeout", plugin=None
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        fixture.fail_next_install(
+            timeout=True, stdout="partial", stderr="slow"
+        )
+        result = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=sha2
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertEqual(result["active_commit"], sha2)
+        self.assertTrue(result["antigravity_mutation_attempted"])
+        self.assertEqual(
+            json.loads(
+                (data_root / "state.json").read_text(encoding="utf-8")
+            ),
+            {
+                "schema_version": 1,
+                "active_commit": sha2,
+                "previous_commit": self.sha1,
+            },
+        )
+        self.assertEqual(
+            os.readlink(data_root / "current"), f"releases/{sha2}"
+        )
+        self.assertFalse((data_root / "transaction.json").exists())
+        agy = result["antigravity_plugin"]
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["action"], "install")
+        self.assertEqual(agy["reason"], "installation_timeout")
+        installation = agy["administrative"]["installation"]
+        self.assertTrue(installation["timed_out"])
+        self.assertEqual(installation["timeout_seconds"], 30)
+        self.assertEqual(installation["stdout"], "partial")
+        self.assertEqual(installation["stderr"], "slow")
+        self.assertEqual(agy["after"]["status"], "not_installed")
+        self.assertEqual(self._verbs(fixture), ["list", "install", "list"])
+
+    def test_partial_install_failure_with_synchronized_observation_remains_failure(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-partial-install"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        fixture.fail_next_install(
+            exit_code=1,
+            stdout="install-out",
+            stderr="install-err",
+            mutate=True,
+        )
+        result = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=sha2
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertEqual(result["active_commit"], sha2)
+        agy = result["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["action"], "replace")
+        self.assertEqual(agy["reason"], "installation_failed")
+        self.assertEqual(agy["before"]["status"], "out_of_sync")
+        self.assertEqual(agy["after"]["status"], "synchronized")
+        raw = agy["administrative"]["installation"]
+        self.assertEqual(raw["status"], "error")
+        self.assertEqual(raw["exit_code"], 1)
+        self.assertEqual(raw["stdout"], "install-out")
+        self.assertEqual(raw["stderr"], "install-err")
+        self.assertEqual(
+            agy["administrative"]["subsequent_listing"]["status"], "ok"
+        )
+        self.assertEqual(self._verbs(fixture), ["list", "install", "list"])
+        self.assertEqual(self._verbs(fixture).count("install"), 1)
+        self.assertNotIn("uninstall", self._verbs(fixture))
+        self.assertNotIn("enable", self._verbs(fixture))
+        self.assertEqual(
+            json.loads(
+                (data_root / "state.json").read_text(encoding="utf-8")
+            )["active_commit"],
+            sha2,
+        )
+        self.assertEqual(
+            os.readlink(data_root / "current"), f"releases/{sha2}"
+        )
+        self.assertFalse((data_root / "transaction.json").exists())
+
+    def test_successful_install_with_divergent_content_afterward_fails(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-post-divergent", plugin=None
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+
+        def diverge(fixture):
+            (fixture.plugin_dir / "plugin.json").write_text(
+                "divergent\n", encoding="utf-8"
+            )
+
+        fixture.after_install = diverge
+        result = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=sha2
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertEqual(result["active_commit"], sha2)
+        agy = result["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["action"], "install")
+        self.assertEqual(agy["reason"], "post_install_out_of_sync")
+        self.assertEqual(agy["before"]["status"], "not_installed")
+        self.assertEqual(agy["after"]["status"], "out_of_sync")
+        self.assertEqual(agy["after"]["content"], "different")
+        self.assertEqual(
+            agy["administrative"]["installation"]["status"], "ok"
+        )
+        self.assertEqual(
+            agy["administrative"]["subsequent_listing"]["status"], "ok"
+        )
+        self.assertEqual(self._verbs(fixture), ["list", "install", "list"])
+        self.assertEqual(
+            json.loads(
+                (data_root / "state.json").read_text(encoding="utf-8")
+            )["active_commit"],
+            sha2,
+        )
+        self.assertFalse((data_root / "transaction.json").exists())
+
+    def test_repeat_upgrade_and_install_repair_previous_administrative_failure(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-repeat-upgrade", plugin=None
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        fixture.fail_next_install(exit_code=1)
+        failed = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=sha2
+        )
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["local_ok"])
+        self.assertEqual(failed["active_commit"], sha2)
+        state_after_failure = (data_root / "state.json").read_bytes()
+        self.assertEqual(self._verbs(fixture), ["list", "install", "list"])
+        repaired = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=sha2
+        )
+        self._assert_lifecycle_fields(repaired)
+        self.assertTrue(repaired["ok"])
+        self.assertTrue(repaired["local_ok"])
+        self.assertFalse(repaired["local_changed"])
+        self.assertTrue(repaired["no_op"])
+        self.assertEqual(repaired["active_commit"], sha2)
+        self.assertEqual(
+            (data_root / "state.json").read_bytes(), state_after_failure
+        )
+        self.assertEqual(
+            json.loads(state_after_failure.decode("utf-8")),
+            {
+                "schema_version": 1,
+                "active_commit": sha2,
+                "previous_commit": self.sha1,
+            },
+        )
+        self.assertEqual(
+            repaired["antigravity_plugin"]["status"], "synchronized"
+        )
+        self.assertEqual(
+            (plugin_dir / "README.txt").read_text(encoding="utf-8"), "v2\n"
+        )
+        self.assertFalse((data_root / "transaction.json").exists())
+
+        home2, data_root2, plugin_dir2, fixture2 = (
+            self._prepare_local_home("home-repeat-install", plugin=None)
+        )
+        fixture2.fail_next_install(exit_code=1)
+        failed_install = self._lifecycle(
+            "install", home=home2, agy=fixture2, commit=self.sha1
+        )
+        self.assertFalse(failed_install["ok"])
+        self.assertTrue(failed_install["local_ok"])
+        self.assertFalse(failed_install["local_changed"])
+        state2_after_failure = (data_root2 / "state.json").read_bytes()
+        repaired_install = self._lifecycle(
+            "install", home=home2, agy=fixture2, commit=self.sha1
+        )
+        self._assert_lifecycle_fields(repaired_install)
+        self.assertTrue(repaired_install["ok"])
+        self.assertTrue(repaired_install["local_ok"])
+        self.assertFalse(repaired_install["local_changed"])
+        self.assertEqual(repaired_install["active_commit"], self.sha1)
+        self.assertTrue(repaired_install["release"]["reused"])
+        self.assertEqual(repaired_install["state"]["status"], "unchanged")
+        self.assertEqual(
+            (data_root2 / "state.json").read_bytes(), state2_after_failure
+        )
+        self.assertEqual(
+            json.loads(state2_after_failure.decode("utf-8")),
+            {
+                "schema_version": 1,
+                "active_commit": self.sha1,
+                "previous_commit": None,
+            },
+        )
+        self.assertEqual(
+            repaired_install["antigravity_plugin"]["status"],
+            "synchronized",
+        )
+        self.assertEqual(
+            (plugin_dir2 / "plugin.json").read_bytes(),
+            (
+                data_root2 / "releases" / self.sha1 / "plugin.json"
+            ).read_bytes(),
+        )
+
+    def test_local_noop_with_divergent_then_synchronized_plugin(self):
+        for command in ("upgrade", "install"):
+            with self.subTest(command=command):
+                home, data_root, plugin_dir, fixture = (
+                    self._prepare_local_home(
+                        f"home-noop-plugin-{command}"
+                    )
+                )
+                (plugin_dir / "plugin.json").write_text(
+                    "divergent\n", encoding="utf-8"
+                )
+                before_state = (data_root / "state.json").read_bytes()
+                before_current = os.readlink(data_root / "current")
+                first = self._lifecycle(
+                    command, home=home, agy=fixture, commit=self.sha1
+                )
+                self._assert_lifecycle_fields(first)
+                self.assertTrue(first["ok"])
+                self.assertTrue(first["local_ok"])
+                self.assertFalse(first["local_changed"])
+                self.assertEqual(first["active_commit"], self.sha1)
+                if command == "upgrade":
+                    self.assertTrue(first["no_op"])
+                self.assertEqual(
+                    (data_root / "state.json").read_bytes(), before_state
+                )
+                self.assertEqual(
+                    os.readlink(data_root / "current"), before_current
+                )
+                agy = first["antigravity_plugin"]
+                self.assertEqual(agy["status"], "synchronized")
+                self.assertEqual(agy["action"], "replace")
+                self.assertEqual(agy["before"]["status"], "out_of_sync")
+                self.assertEqual(agy["before"]["identity"], "verified")
+                self.assertEqual(agy["after"]["status"], "synchronized")
+                self.assertEqual(
+                    self._verbs(fixture), ["list", "install", "list"]
+                )
+                fixture.calls.clear()
+                second = self._lifecycle(
+                    command, home=home, agy=fixture, commit=self.sha1
+                )
+                self._assert_lifecycle_fields(second)
+                self.assertTrue(second["ok"])
+                self.assertFalse(second["local_changed"])
+                self.assertEqual(
+                    (data_root / "state.json").read_bytes(), before_state
+                )
+                self.assertEqual(
+                    os.readlink(data_root / "current"), before_current
+                )
+                agy2 = second["antigravity_plugin"]
+                self.assertEqual(agy2["status"], "no_op")
+                self.assertEqual(agy2["action"], "none")
+                self.assertEqual(agy2["before"]["status"], "synchronized")
+                self.assertIsNone(agy2["after"])
+                self.assertEqual(self._verbs(fixture), ["list"])
+                self.assertFalse(second["antigravity_mutation_attempted"])
+
+    def test_standalone_sync_agy_repairs_after_lifecycle_administrative_failure(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-standalone-repair", plugin=None
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        fixture.fail_next_install(exit_code=1)
+        failed = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=sha2
+        )
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["local_ok"])
+        self.assertEqual(failed["active_commit"], sha2)
+        self.assertEqual(self._verbs(fixture), ["list", "install", "list"])
+        self.assertEqual(self._verbs(fixture).count("install"), 1)
+        before_local = self._local_snapshot(home, data_root)
+        self.assertFalse(os.path.lexists(plugin_dir))
+        runner = self._admin_runner(fixture)
+        with patch.object(self.mod.subprocess, "run", side_effect=runner):
+            repaired = self.mod.sync_agy(
+                home=home,
+                repo_root=self.repo,
+                agy_bin="/fake/agy",
+            )
+        self.assertTrue(repaired["ok"])
+        self.assertEqual(repaired["status"], "synchronized")
+        self.assertEqual(repaired["action"], "install")
+        self.assertEqual(repaired["active_commit"], sha2)
+        self.assertEqual(repaired["after"]["status"], "synchronized")
+        self.assertEqual(
+            self._verbs(fixture), ["list", "install", "list", "list", "install", "list"]
+        )
+        self.assertEqual(self._local_snapshot(home, data_root), before_local)
+        self.assertEqual(
+            (plugin_dir / "README.txt").read_text(encoding="utf-8"), "v2\n"
+        )
+        self.assertEqual(
+            json.loads(
+                (data_root / "state.json").read_text(encoding="utf-8")
+            )["active_commit"],
+            sha2,
+        )
+
+    def test_explicit_skip_for_all_three_commands_never_invokes_antigravity(self):
+        home = self.root / "home-skip"
+        home.mkdir()
+        fixture = StatefulAgyAdministration(
+            home.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        installed = self._lifecycle(
+            "install",
+            home=home,
+            agy=fixture,
+            skip_agy_plugin=True,
+            admin=self._forbid_admin,
+        )
+        self._assert_lifecycle_fields(installed)
+        self.assertTrue(installed["ok"])
+        self.assertTrue(installed["local_ok"])
+        self.assertTrue(installed["local_changed"])
+        self.assertEqual(installed["active_commit"], self.sha1)
+        self.assertTrue(installed["antigravity_skipped"])
+        self.assertFalse(installed["antigravity_mutation_attempted"])
+        self.assertEqual(installed["antigravity_plugin"]["status"], "skipped_by_flag")
+        self.assertEqual(
+            installed["antigravity_plugin"]["reason"], "skipped_by_flag"
+        )
+        self.assertEqual(installed["antigravity_plugin"]["action"], "none")
+        self.assertEqual(installed["antigravity_plugin"]["active_commit"], self.sha1)
+        self.assertEqual(
+            installed["antigravity_plugin"]["administrative"],
+            {
+                "initial_listing": None,
+                "installation": None,
+                "subsequent_listing": None,
+            },
+        )
+        self.assertFalse(installed["antigravity_plugin"]["local_changed"])
+        self.assertFalse(
+            installed["antigravity_plugin"]["external_mutation_attempted"]
+        )
+        self.assertIsNone(installed["antigravity_plugin"]["before"])
+        self.assertIsNone(installed["antigravity_plugin"]["after"])
+        self.assertIsNone(installed["antigravity_plugin"]["release"])
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        upgraded = self._lifecycle(
+            "upgrade",
+            home=home,
+            agy=fixture,
+            commit=sha2,
+            skip_agy_plugin=True,
+            admin=self._forbid_admin,
+        )
+        self._assert_lifecycle_fields(upgraded)
+        self.assertTrue(upgraded["ok"])
+        self.assertTrue(upgraded["local_ok"])
+        self.assertTrue(upgraded["local_changed"])
+        self.assertEqual(upgraded["active_commit"], sha2)
+        self.assertTrue(upgraded["antigravity_skipped"])
+        self.assertEqual(upgraded["antigravity_plugin"]["status"], "skipped_by_flag")
+        self.assertEqual(
+            upgraded["antigravity_plugin"]["reason"], "skipped_by_flag"
+        )
+        self.assertEqual(upgraded["antigravity_plugin"]["action"], "none")
+        self.assertEqual(upgraded["antigravity_plugin"]["active_commit"], sha2)
+        self.assertEqual(
+            upgraded["antigravity_plugin"]["administrative"],
+            {
+                "initial_listing": None,
+                "installation": None,
+                "subsequent_listing": None,
+            },
+        )
+        rolled = self._lifecycle(
+            "rollback",
+            home=home,
+            agy=fixture,
+            skip_agy_plugin=True,
+            admin=self._forbid_admin,
+        )
+        self._assert_lifecycle_fields(rolled)
+        self.assertTrue(rolled["ok"])
+        self.assertTrue(rolled["local_ok"])
+        self.assertTrue(rolled["local_changed"])
+        self.assertEqual(rolled["active_commit"], self.sha1)
+        self.assertTrue(rolled["antigravity_skipped"])
+        self.assertEqual(rolled["antigravity_plugin"]["status"], "skipped_by_flag")
+        self.assertEqual(
+            rolled["antigravity_plugin"]["reason"], "skipped_by_flag"
+        )
+        self.assertEqual(rolled["antigravity_plugin"]["action"], "none")
+        self.assertEqual(rolled["antigravity_plugin"]["active_commit"], self.sha1)
+        self.assertEqual(
+            rolled["antigravity_plugin"]["administrative"],
+            {
+                "initial_listing": None,
+                "installation": None,
+                "subsequent_listing": None,
+            },
+        )
+        self.assertEqual(fixture.calls, [])
+
+        parser = self.mod.build_parser()
+        for command in ("install", "upgrade", "rollback"):
+            for flag in ("--skip-agy", "--skip-agy-plugin"):
+                with self.subTest(command=command, flag=flag):
+                    args = parser.parse_args([command, flag])
+                    self.assertTrue(args.skip_agy_plugin)
+
+    def test_dry_run_for_all_three_commands_reports_intent_only(self):
+        fresh_home = self.root / "home-dry-install"
+        fresh_home.mkdir()
+        fresh_fixture = StatefulAgyAdministration(
+            fresh_home.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        before_fresh = snapshot_tree(fresh_home)
+        install_preview = self._lifecycle(
+            "install",
+            home=fresh_home,
+            agy=fresh_fixture,
+            dry_run=True,
+            admin=self._forbid_admin,
+        )
+        self._assert_lifecycle_fields(install_preview)
+        self.assertTrue(install_preview["ok"])
+        self.assertTrue(install_preview["local_ok"])
+        self.assertFalse(install_preview["local_changed"])
+        self.assertIsNone(install_preview["active_commit"])
+        install_agy = install_preview["antigravity_plugin"]
+        self.assertTrue(install_agy["ok"])
+        self.assertEqual(install_agy["status"], "dry_run")
+        self.assertEqual(
+            install_agy["action"], "inspect_then_sync_if_required"
+        )
+        self.assertIsNone(install_agy["active_commit"])
+        self.assertIsNone(install_agy["before"])
+        self.assertIsNone(install_agy["after"])
+        self.assertIsNone(install_agy["release"])
+        self.assertFalse(install_preview["antigravity_mutation_attempted"])
+        self.assertEqual(
+            install_agy["administrative"],
+            {
+                "initial_listing": None,
+                "installation": None,
+                "subsequent_listing": None,
+            },
+        )
+        self.assertEqual(snapshot_tree(fresh_home), before_fresh)
+        self.assertEqual(fresh_fixture.calls, [])
+
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-dry-upgrade"
+        )
+        before_upgrade = self._local_snapshot(home, data_root)
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        upgrade_preview = self._lifecycle(
+            "upgrade",
+            home=home,
+            agy=fixture,
+            commit=sha2,
+            dry_run=True,
+            admin=self._forbid_admin,
+        )
+        self._assert_lifecycle_fields(upgrade_preview)
+        self.assertTrue(upgrade_preview["ok"])
+        self.assertTrue(upgrade_preview["local_ok"])
+        self.assertFalse(upgrade_preview["local_changed"])
+        self.assertEqual(upgrade_preview["active_commit"], self.sha1)
+        upgrade_agy = upgrade_preview["antigravity_plugin"]
+        self.assertTrue(upgrade_agy["ok"])
+        self.assertEqual(upgrade_agy["status"], "dry_run")
+        self.assertEqual(upgrade_agy["active_commit"], self.sha1)
+        self.assertNotEqual(upgrade_preview["active_commit"], sha2)
+        self.assertIsNone(upgrade_agy["release"])
+        self.assertIsNone(upgrade_agy["before"])
+        self.assertIsNone(upgrade_agy["after"])
+        self.assertFalse(upgrade_preview["antigravity_mutation_attempted"])
+        self.assertEqual(self._local_snapshot(home, data_root), before_upgrade)
+        self.assertFalse((data_root / "releases" / sha2).exists())
+        self.assertEqual(fixture.calls, [])
+
+        home2, data_root2, _plugin2, fixture2 = self._prepare_local_home(
+            "home-dry-rollback"
+        )
+        upgraded = self._lifecycle(
+            "upgrade",
+            home=home2,
+            agy=fixture2,
+            commit=sha2,
+            skip_agy_plugin=True,
+        )
+        self.assertTrue(upgraded["ok"])
+        before_rollback = self._local_snapshot(home2, data_root2)
+        rollback_preview = self._lifecycle(
+            "rollback",
+            home=home2,
+            agy=fixture2,
+            dry_run=True,
+            admin=self._forbid_admin,
+        )
+        self._assert_lifecycle_fields(rollback_preview)
+        self.assertTrue(rollback_preview["ok"])
+        self.assertTrue(rollback_preview["local_ok"])
+        self.assertFalse(rollback_preview["local_changed"])
+        self.assertEqual(rollback_preview["active_commit"], sha2)
+        rollback_agy = rollback_preview["antigravity_plugin"]
+        self.assertTrue(rollback_agy["ok"])
+        self.assertEqual(rollback_agy["status"], "dry_run")
+        self.assertEqual(rollback_agy["active_commit"], sha2)
+        self.assertNotEqual(rollback_preview["active_commit"], self.sha1)
+        self.assertIsNone(rollback_agy["release"])
+        self.assertIsNone(rollback_agy["after"])
+        self.assertFalse(rollback_preview["antigravity_mutation_attempted"])
+        self.assertEqual(
+            self._local_snapshot(home2, data_root2), before_rollback
+        )
+        self.assertEqual(fixture2.calls, [])
+
+    def test_dry_run_combined_with_skip_prefers_explicit_skip(self):
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        cases = []
+        fresh_home = self.root / "home-dry-skip-install"
+        fresh_home.mkdir()
+        cases.append(("install", fresh_home, None, None))
+        upgrade_home, upgrade_data, _p, _f = self._prepare_local_home(
+            "home-dry-skip-upgrade"
+        )
+        cases.append(("upgrade", upgrade_home, self.sha1, upgrade_data))
+        rollback_home, rollback_data, _p2, _f2 = self._prepare_local_home(
+            "home-dry-skip-rollback"
+        )
+        pre = self._lifecycle(
+            "upgrade",
+            home=rollback_home,
+            agy=_f2,
+            commit=sha2,
+            skip_agy_plugin=True,
+        )
+        self.assertTrue(pre["ok"])
+        cases.append(("rollback", rollback_home, sha2, rollback_data))
+        for command, home, expected_active, data_root in cases:
+            with self.subTest(command=command):
+                fixture = StatefulAgyAdministration(
+                    home.resolve()
+                    / ".gemini"
+                    / "config"
+                    / "plugins"
+                    / "superpowers-hybrid"
+                )
+                before = snapshot_tree(home)
+                kwargs = {
+                    "home": home,
+                    "agy": fixture,
+                    "dry_run": True,
+                    "skip_agy_plugin": True,
+                    "admin": self._forbid_admin,
+                }
+                if command != "install":
+                    kwargs["commit"] = sha2 if command == "upgrade" else None
+                    if command == "rollback":
+                        kwargs.pop("commit")
+                result = self._lifecycle(command, **kwargs)
+                self._assert_lifecycle_fields(result)
+                self.assertTrue(result["ok"])
+                self.assertTrue(result["local_ok"])
+                self.assertFalse(result["local_changed"])
+                self.assertEqual(result["active_commit"], expected_active)
+                self.assertTrue(result["antigravity_skipped"])
+                agy = result["antigravity_plugin"]
+                self.assertEqual(agy["status"], "skipped_by_flag")
+                self.assertEqual(agy["reason"], "skipped_by_flag")
+                self.assertNotEqual(agy["status"], "dry_run")
+                self.assertEqual(agy["action"], "none")
+                self.assertIsNone(agy["before"])
+                self.assertIsNone(agy["after"])
+                self.assertFalse(result["antigravity_mutation_attempted"])
+                self.assertEqual(snapshot_tree(home), before)
+                self.assertEqual(fixture.calls, [])
+
+    def test_cli_exit_codes_and_json_contract(self):
+        home1 = self.root / "home-cli-ok"
+        home1.mkdir()
+        fixture1 = StatefulAgyAdministration(
+            home1.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        code, out, err = self._run_cli(
+            [
+                "install",
+                "--home",
+                str(home1),
+                "--agy-bin",
+                "/fake/agy",
+            ],
+            agy=fixture1,
+        )
+        self.assertEqual((code, err), (0, ""))
+        payload = json.loads(out)
+        self._assert_lifecycle_fields(payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["local_ok"])
+        self.assertTrue(payload["local_changed"])
+        self.assertEqual(payload["active_commit"], self.sha1)
+        self.assertEqual(
+            payload["antigravity_plugin"]["status"], "synchronized"
+        )
+
+        home2 = self.root / "home-cli-admin-fail"
+        home2.mkdir()
+        fixture2 = StatefulAgyAdministration(
+            home2.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        fixture2.fail_next_list(exit_code=2, stderr="listing failed")
+        code, out, err = self._run_cli(
+            [
+                "install",
+                "--home",
+                str(home2),
+                "--agy-bin",
+                "/fake/agy",
+            ],
+            agy=fixture2,
+        )
+        self.assertEqual((code, err), (1, ""))
+        payload = json.loads(out)
+        self._assert_lifecycle_fields(payload)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["local_ok"])
+        self.assertTrue(payload["local_changed"])
+        self.assertEqual(payload["active_commit"], self.sha1)
+        self.assertEqual(
+            payload["antigravity_plugin"]["status"], "error"
+        )
+        data2 = home2 / ".local" / "share" / "superpowers-hybrid"
+        self.assertEqual(
+            json.loads(
+                (data2 / "state.json").read_text(encoding="utf-8")
+            )["active_commit"],
+            self.sha1,
+        )
+        self.assertEqual(
+            os.readlink(data2 / "current"), f"releases/{self.sha1}"
+        )
+
+        home3 = self.root / "home-cli-skip"
+        home3.mkdir()
+        fixture3 = StatefulAgyAdministration(
+            home3.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        code, out, err = self._run_cli(
+            [
+                "install",
+                "--home",
+                str(home3),
+                "--agy-bin",
+                "/fake/agy",
+                "--skip-agy",
+            ],
+            agy=fixture3,
+            admin=self._forbid_admin,
+        )
+        self.assertEqual((code, err), (0, ""))
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["local_ok"])
+        self.assertTrue(payload["antigravity_skipped"])
+        self.assertEqual(
+            payload["antigravity_plugin"]["reason"], "skipped_by_flag"
+        )
+        self.assertEqual(fixture3.calls, [])
+
+        home4 = self.root / "home-cli-dry"
+        home4.mkdir()
+        fixture4 = StatefulAgyAdministration(
+            home4.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        code, out, err = self._run_cli(
+            [
+                "install",
+                "--home",
+                str(home4),
+                "--agy-bin",
+                "/fake/agy",
+                "--dry-run",
+            ],
+            agy=fixture4,
+            admin=self._forbid_admin,
+        )
+        self.assertEqual((code, err), (0, ""))
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["local_changed"])
+        self.assertEqual(
+            payload["antigravity_plugin"]["status"], "dry_run"
+        )
+        self.assertFalse(
+            (home4 / ".local" / "share" / "superpowers-hybrid").exists()
+        )
+        self.assertEqual(fixture4.calls, [])
+
+        home5, data5, _plugin5, fixture5 = self._prepare_local_home(
+            "home-cli-local-fail"
+        )
+        self._publish_pending_journal(data5)
+        code, out, err = self._run_cli(
+            [
+                "install",
+                "--home",
+                str(home5),
+                "--agy-bin",
+                "/fake/agy",
+            ],
+            agy=fixture5,
+            admin=self._forbid_admin,
+        )
+        self.assertEqual((code, err), (1, ""))
+        payload = json.loads(out)
+        self.assertFalse(payload["ok"])
+        self.assertFalse(payload["local_ok"])
+        self.assertEqual(
+            payload["antigravity_plugin"]["status"], "not_attempted"
+        )
+        self.assertEqual(fixture5.calls, [])
+
+        home6, data6, _plugin6, fixture6 = self._prepare_local_home(
+            "home-cli-exception"
+        )
+        self._write_and_commit("README.txt", "v2\n", "second")
+        code, out, err = self._run_cli(
+            [
+                "install",
+                "--home",
+                str(home6),
+                "--agy-bin",
+                "/fake/agy",
+            ],
+            agy=fixture6,
+            admin=self._forbid_admin,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("ERROR", err)
+        self.assertEqual(
+            (data6 / "state.json").read_bytes(),
+            (home6 / ".local" / "share" / "superpowers-hybrid" / "state.json").read_bytes(),
+        )
+        self.assertEqual(fixture6.calls, [])
+
+        home7 = self.root / "home-cli-absent"
+        home7.mkdir()
+        fixture7 = StatefulAgyAdministration(
+            home7.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        code, out, err = self._run_cli(
+            ["install", "--home", str(home7)],
+            agy=fixture7,
+            which=lambda name: None,
+            admin=self._forbid_admin,
+        )
+        self.assertEqual((code, err), (0, ""))
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["local_ok"])
+        self.assertTrue(payload["antigravity_optional_absence"])
+        self.assertEqual(
+            payload["antigravity_plugin"]["status"], "unavailable"
+        )
+        self.assertEqual(fixture7.calls, [])
+
+    def test_lifecycle_preserves_complete_structured_sync_evidence(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-structured"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        fixture.fail_next_install(
+            exit_code=3,
+            stdout="install stdout\n",
+            stderr="install stderr\n",
+        )
+        result = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=sha2
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertEqual(result["active_commit"], sha2)
+        self.assertTrue(result["antigravity_mutation_attempted"])
+        self.assertFalse(result["antigravity_skipped"])
+        self.assertFalse(result["antigravity_optional_absence"])
+        agy = result["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["action"], "replace")
+        self.assertEqual(agy["reason"], "installation_failed")
+        self.assertEqual(agy["active_commit"], sha2)
+        self.assertFalse(agy["local_changed"])
+        self.assertTrue(agy["external_mutation_attempted"])
+        self.assertEqual(agy["before"]["status"], "out_of_sync")
+        self.assertEqual(agy["before"]["identity"], "verified")
+        self.assertEqual(agy["before"]["content"], "different")
+        self.assertEqual(agy["after"]["status"], "out_of_sync")
+        initial = agy["administrative"]["initial_listing"]
+        self.assertEqual(initial["status"], "ok")
+        self.assertEqual(initial["exit_code"], 0)
+        self.assertEqual(
+            initial["command"], ["/fake/agy", "plugin", "list", "--json"]
+        )
+        installation = agy["administrative"]["installation"]
+        self.assertEqual(installation["status"], "error")
+        self.assertEqual(installation["exit_code"], 3)
+        self.assertEqual(
+            installation["command"],
+            [
+                "/fake/agy",
+                "plugin",
+                "install",
+                str(data_root / "releases" / sha2),
+            ],
+        )
+        self.assertEqual(installation["stdout"], "install stdout")
+        self.assertEqual(installation["stderr"], "install stderr")
+        subsequent = agy["administrative"]["subsequent_listing"]
+        self.assertEqual(subsequent["status"], "ok")
+        self.assertEqual(subsequent["exit_code"], 0)
+        for semantic in (agy["before"], agy["after"]):
+            self.assertIn("status", semantic)
+            self.assertIn("identity", semantic)
+            self.assertIn("content", semantic)
+            self.assertIn("enabled", semantic)
+            self.assertNotIn("exit_code", semantic)
+            self.assertNotIn("stderr", semantic)
+        rendered = json.dumps(result)
+        self.assertNotIn('"files":', rendered)
+        self.assertNotIn('"manifest"', rendered)
+        self.assertEqual(len(fixture.calls), 3)
+        self.assertEqual(
+            set(fixture.calls[0][1]),
+            {"timeout", "env", "capture_output", "text", "check"},
+        )
+
+    def test_switch_failure_before_change_reports_false_local_changed(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-localchange-before"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        self.mod.materialize_release(
+            repo_root=self.repo, data_root=data_root, commit=sha2
+        )
+        before_local = self._local_snapshot(home, data_root)
+        before_state = (data_root / "state.json").read_bytes()
+        before_current = os.readlink(data_root / "current")
+
+        with patch.object(
+            self.mod,
+            "_build_transaction_journal",
+            side_effect=OSError("simulated journal preparation failure"),
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], False)
+        self.assertEqual(result["failure_stage"], "transaction_preparation")
+        self.assertEqual(
+            result["original_error"], "simulated journal preparation failure"
+        )
+        self.assertIn("simulated journal preparation failure", result["error"])
+        self.assertEqual(
+            result["antigravity_plugin"]["status"], "not_attempted"
+        )
+        self.assertEqual(
+            result["antigravity_plugin"]["reason"], "local_failure"
+        )
+        self.assertEqual((data_root / "state.json").read_bytes(), before_state)
+        self.assertEqual(os.readlink(data_root / "current"), before_current)
+        self.assertFalse((data_root / "transaction.json").exists())
+        self.assertEqual(self._local_snapshot(home, data_root), before_local)
+        self.assertEqual(fixture.calls, [])
+
+    def test_switch_failure_after_change_reports_true_local_changed(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-localchange-after"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        self.mod.materialize_release(
+            repo_root=self.repo, data_root=data_root, commit=sha2
+        )
+        before_state = (data_root / "state.json").read_bytes()
+
+        with patch.object(
+            self.mod,
+            "_publish_state_bytes",
+            side_effect=OSError("simulated state publication failure"),
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertTrue(result["release"]["reused"])
+        self.assertEqual(result["failure_stage"], "state_publication")
+        self.assertEqual(
+            result["original_error"], "simulated state publication failure"
+        )
+        self.assertTrue(result["transaction"]["present"])
+        self.assertEqual(os.readlink(data_root / "current"), f"releases/{sha2}")
+        self.assertEqual((data_root / "state.json").read_bytes(), before_state)
+        self.assertTrue((data_root / "transaction.json").is_file())
+        self.assertEqual(
+            result["antigravity_plugin"]["status"], "not_attempted"
+        )
+        self.assertEqual(fixture.calls, [])
+
+    def test_materialization_failure_reports_residual_persistent_change(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-localchange-materialize"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+
+        def materialize_then_fail(**kwargs):
+            residual = data_root / "releases" / sha2
+            residual.mkdir(parents=True)
+            (residual / "README.txt").write_text("partial\n", encoding="utf-8")
+            raise self.mod.ReleaseError(
+                "simulated materialization failure after publication"
+            )
+
+        with patch.object(
+            self.mod, "materialize_release", side_effect=materialize_then_fail
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertEqual(result["target"]["status"], "materialization_error")
+        self.assertIn(
+            "simulated materialization failure after publication",
+            result["error"],
+        )
+        self.assertEqual(
+            result["target"]["error"],
+            "simulated materialization failure after publication",
+        )
+        self.assertTrue((data_root / "releases" / sha2).is_dir())
+        self.assertEqual(
+            json.loads(
+                (data_root / "state.json").read_text(encoding="utf-8")
+            ),
+            {
+                "schema_version": 1,
+                "active_commit": self.sha1,
+                "previous_commit": None,
+            },
+        )
+        self.assertEqual(
+            result["antigravity_plugin"]["status"], "not_attempted"
+        )
+        self.assertEqual(fixture.calls, [])
+
+    def test_journal_publication_failure_ignores_preexisting_stale_temp(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-journal-stale-temp"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        self.mod.materialize_release(
+            repo_root=self.repo, data_root=data_root, commit=sha2
+        )
+        stale_temp = data_root / ".transaction.json.tmp-stale"
+        stale_temp.write_bytes(b"pre-existing stale residue\n")
+        before_local = self._local_snapshot(home, data_root)
+        before_state = (data_root / "state.json").read_bytes()
+        before_current = os.readlink(data_root / "current")
+
+        with patch.object(
+            self.mod,
+            "_publish_transaction_journal",
+            side_effect=OSError("simulated failure before journal publication"),
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], False)
+        self.assertEqual(result["failure_stage"], "journal_publication")
+        self.assertEqual(
+            result["original_error"],
+            "simulated failure before journal publication",
+        )
+        self.assertIs(result["transaction"]["present"], False)
+        self.assertFalse((data_root / "transaction.json").exists())
+        self.assertEqual(stale_temp.read_bytes(), b"pre-existing stale residue\n")
+        self.assertEqual((data_root / "state.json").read_bytes(), before_state)
+        self.assertEqual(os.readlink(data_root / "current"), before_current)
+        self.assertEqual(
+            self._local_snapshot(home, data_root), before_local
+        )
+        self.assertEqual(fixture.calls, [])
+
+    def test_journal_publication_failure_reports_operation_owned_temp_residue(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-journal-owned-temp"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        self.mod.materialize_release(
+            repo_root=self.repo, data_root=data_root, commit=sha2
+        )
+        owned_temp = data_root / ".transaction.json.tmp-owned"
+        before_state = (data_root / "state.json").read_bytes()
+        before_current = os.readlink(data_root / "current")
+
+        def publish_and_leave_residue(data_root_arg, journal):
+            (data_root_arg / owned_temp.name).write_bytes(b"owned residue\n")
+            raise OSError("simulated publication failure with residue")
+
+        with patch.object(
+            self.mod,
+            "_publish_transaction_journal",
+            side_effect=publish_and_leave_residue,
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertEqual(result["failure_stage"], "journal_publication")
+        self.assertTrue(owned_temp.is_file())
+        self.assertEqual(owned_temp.read_bytes(), b"owned residue\n")
+        self.assertEqual((data_root / "state.json").read_bytes(), before_state)
+        self.assertEqual(os.readlink(data_root / "current"), before_current)
+        self.assertFalse((data_root / "transaction.json").exists())
+        self.assertEqual(fixture.calls, [])
+
+    def test_materialization_failure_with_reused_validated_release_is_no_change(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-materialize-reused-early"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        self.mod.materialize_release(
+            repo_root=self.repo, data_root=data_root, commit=sha2
+        )
+        release_dir = data_root / "releases" / sha2
+        manifest_path = data_root / "releases" / f"{sha2}.json"
+        release_before = snapshot_tree(release_dir)
+        manifest_before = manifest_path.read_bytes()
+        state_before = (data_root / "state.json").read_bytes()
+        current_before = os.readlink(data_root / "current")
+
+        with patch.object(
+            self.mod,
+            "materialize_release",
+            side_effect=self.mod.ReleaseError(
+                "simulated early failure before release change"
+            ),
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], False)
+        self.assertEqual(result["target"]["status"], "materialization_error")
+        self.assertEqual(
+            result["target"]["error"],
+            "simulated early failure before release change",
+        )
+        self.assertEqual(snapshot_tree(release_dir), release_before)
+        self.assertEqual(manifest_path.read_bytes(), manifest_before)
+        self.assertEqual((data_root / "state.json").read_bytes(), state_before)
+        self.assertEqual(os.readlink(data_root / "current"), current_before)
+        self.assertFalse((data_root / "transaction.json").exists())
+        self.assertEqual(fixture.calls, [])
+
+    def test_materialization_failure_ignores_preexisting_staging_and_manifest_temps(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-materialize-stale-temps"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        releases = data_root / "releases"
+        stale_staging = releases / f".staging-{sha2}-stale"
+        stale_staging.mkdir()
+        stale_manifest = releases / f".manifest-{sha2}-stale.json"
+        stale_manifest.write_bytes(b"stale manifest temp\n")
+        state_before = (data_root / "state.json").read_bytes()
+        current_before = os.readlink(data_root / "current")
+
+        with patch.object(
+            self.mod,
+            "materialize_release",
+            side_effect=self.mod.ReleaseError(
+                "simulated early failure with stale temps"
+            ),
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], False)
+        self.assertEqual(result["target"]["status"], "materialization_error")
+        self.assertTrue(stale_staging.is_dir())
+        self.assertEqual(stale_manifest.read_bytes(), b"stale manifest temp\n")
+        self.assertFalse((releases / sha2).exists())
+        self.assertFalse((releases / f"{sha2}.json").exists())
+        self.assertEqual((data_root / "state.json").read_bytes(), state_before)
+        self.assertEqual(os.readlink(data_root / "current"), current_before)
+        self.assertFalse((data_root / "transaction.json").exists())
+        self.assertEqual(fixture.calls, [])
+
+    def test_materialization_failure_reports_new_staging_residue(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-materialize-owned-temp"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        releases = data_root / "releases"
+        owned_staging = releases / f".staging-{sha2}-owned"
+        state_before = (data_root / "state.json").read_bytes()
+        current_before = os.readlink(data_root / "current")
+
+        def materialize_and_leave_residue(**kwargs):
+            owned_staging.mkdir()
+            (owned_staging / "partial.txt").write_text(
+                "partial\n", encoding="utf-8"
+            )
+            raise self.mod.ReleaseError(
+                "simulated materialization failure with staging residue"
+            )
+
+        with patch.object(
+            self.mod,
+            "materialize_release",
+            side_effect=materialize_and_leave_residue,
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertEqual(result["target"]["status"], "materialization_error")
+        self.assertTrue(owned_staging.is_dir())
+        self.assertEqual(
+            (owned_staging / "partial.txt").read_text(encoding="utf-8"),
+            "partial\n",
+        )
+        self.assertEqual((data_root / "state.json").read_bytes(), state_before)
+        self.assertEqual(os.readlink(data_root / "current"), current_before)
+        self.assertFalse((data_root / "transaction.json").exists())
+        self.assertEqual(fixture.calls, [])
+
+    def test_materialization_failure_with_indeterminate_release_observation_is_null(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-materialize-indeterminate"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        release_dir = data_root / "releases" / sha2
+        manifest_path = data_root / "releases" / f"{sha2}.json"
+        real_lexists = self.mod._lexists_strict
+        failed = {"value": False}
+
+        def lexists_after_failure(path):
+            if failed["value"] and Path(path) in (release_dir, manifest_path):
+                raise self.mod.ReleaseError(
+                    "simulated release inspection failure after materialization error"
+                )
+            return real_lexists(path)
+
+        def materialize_then_fail(**kwargs):
+            failed["value"] = True
+            raise self.mod.ReleaseError(
+                "simulated early failure before release change"
+            )
+
+        with patch.object(
+            self.mod, "materialize_release", side_effect=materialize_then_fail
+        ), patch.object(
+            self.mod, "_lexists_strict", side_effect=lexists_after_failure
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIsNone(result["local_changed"])
+        self.assertIn('"local_changed": null', json.dumps(result))
+        self.assertEqual(result["target"]["status"], "materialization_error")
+        self.assertEqual(fixture.calls, [])
+
+    def test_materialization_failure_with_release_exists_and_manifest_unreadable_is_true(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-materialize-release-confirmed"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        release_dir = data_root / "releases" / sha2
+        manifest_path = data_root / "releases" / f"{sha2}.json"
+        real_lexists = self.mod._lexists_strict
+        failed = {"value": False}
+
+        def lexists_after_failure(path):
+            if failed["value"] and Path(path) == manifest_path and release_dir.exists():
+                raise self.mod.ReleaseError(
+                    "simulated manifest inspection failure after release publication"
+                )
+            return real_lexists(path)
+
+        def materialize_then_fail(**kwargs):
+            failed["value"] = True
+            release_dir.mkdir()
+            (release_dir / "partial.txt").write_text(
+                "partial\n", encoding="utf-8"
+            )
+            raise self.mod.ReleaseError(
+                "simulated materialization failure after release publication"
+            )
+
+        with patch.object(
+            self.mod, "materialize_release", side_effect=materialize_then_fail
+        ), patch.object(
+            self.mod, "_lexists_strict", side_effect=lexists_after_failure
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertEqual(result["target"]["status"], "materialization_error")
+        self.assertTrue(release_dir.is_dir())
+        self.assertEqual(fixture.calls, [])
+
+    def test_materialization_failure_with_manifest_exists_and_release_unreadable_is_true(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-materialize-manifest-confirmed"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        release_dir = data_root / "releases" / sha2
+        manifest_path = data_root / "releases" / f"{sha2}.json"
+        real_lexists = self.mod._lexists_strict
+        failed = {"value": False}
+
+        def lexists_after_failure(path):
+            if failed["value"] and Path(path) == release_dir and manifest_path.exists():
+                raise self.mod.ReleaseError(
+                    "simulated release inspection failure after manifest publication"
+                )
+            return real_lexists(path)
+
+        def materialize_then_fail(**kwargs):
+            failed["value"] = True
+            manifest_path.write_text("partial\n", encoding="utf-8")
+            raise self.mod.ReleaseError(
+                "simulated materialization failure after manifest publication"
+            )
+
+        with patch.object(
+            self.mod, "materialize_release", side_effect=materialize_then_fail
+        ), patch.object(
+            self.mod, "_lexists_strict", side_effect=lexists_after_failure
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertEqual(result["target"]["status"], "materialization_error")
+        self.assertTrue(manifest_path.is_file())
+        self.assertEqual(fixture.calls, [])
+
+    def test_indeterminate_switch_failure_serializes_null_local_changed(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-localchange-null"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        self.mod.materialize_release(
+            repo_root=self.repo, data_root=data_root, commit=sha2
+        )
+        before_state = (data_root / "state.json").read_bytes()
+        before_current = os.readlink(data_root / "current")
+        real_inspect_journal = self.mod._inspect_transaction_journal
+        calls = {"count": 0}
+
+        def inspect_then_fail(root):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return real_inspect_journal(root)
+            return {
+                "kind": "inspection_error",
+                "path": data_root / "transaction.json",
+                "journal": None,
+                "raw": None,
+                "error": "simulated journal observation failure",
+            }
+
+        with patch.object(
+            self.mod,
+            "_publish_transaction_journal",
+            side_effect=OSError("simulated journal publication failure"),
+        ), patch.object(
+            self.mod,
+            "_inspect_transaction_journal",
+            side_effect=inspect_then_fail,
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIsNone(result["local_changed"])
+        self.assertEqual(result["failure_stage"], "journal_publication")
+        self.assertEqual(
+            result["original_error"], "simulated journal publication failure"
+        )
+        self.assertIsNone(result["transaction"]["present"])
+        self.assertEqual(
+            json.loads(json.dumps(result))["local_changed"], None
+        )
+        self.assertIn('"local_changed": null', json.dumps(result))
+        self.assertEqual((data_root / "state.json").read_bytes(), before_state)
+        self.assertEqual(os.readlink(data_root / "current"), before_current)
+        self.assertFalse((data_root / "transaction.json").exists())
+        self.assertEqual(
+            result["antigravity_plugin"]["status"], "not_attempted"
+        )
+        self.assertEqual(fixture.calls, [])
+
+    def test_administrative_failure_after_local_noop_keeps_local_changed_false(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-admin-noop"
+        )
+        before_local = self._local_snapshot(home, data_root)
+        before_state = (data_root / "state.json").read_bytes()
+        fixture.fail_next_list(
+            exit_code=2, stdout="noop-list-out", stderr="noop-list-err"
+        )
+        result = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=self.sha1
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertIs(result["local_changed"], False)
+        self.assertTrue(result["no_op"])
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertEqual((data_root / "state.json").read_bytes(), before_state)
+        self.assertEqual(self._local_snapshot(home, data_root), before_local)
+        agy = result["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["action"], "none")
+        self.assertEqual(agy["reason"], "antigravity_listing_failed")
+        self.assertEqual(
+            agy["administrative"]["initial_listing"]["exit_code"], 2
+        )
+        self.assertEqual(self._verbs(fixture), ["list"])
+        self.assertFalse(result["antigravity_mutation_attempted"])
+
+    def test_local_failure_preserves_diagnostics_when_active_observation_fails(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-localerror-supplement"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        real_inspect_state = self.mod._inspect_state
+        calls = {"count": 0}
+
+        def inspect_then_fail(root):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise PermissionError(
+                    "simulated supplemental state observation failure"
+                )
+            return real_inspect_state(root)
+
+        with patch.object(
+            self.mod,
+            "_publish_state_bytes",
+            side_effect=OSError("simulated state publication failure"),
+        ), patch.object(
+            self.mod, "_inspect_state", side_effect=inspect_then_fail
+        ):
+            result = self._lifecycle(
+                "upgrade",
+                home=home,
+                agy=fixture,
+                commit=sha2,
+                admin=self._forbid_admin,
+            )
+
+        self._assert_lifecycle_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertEqual(result["failure_stage"], "state_publication")
+        self.assertEqual(
+            result["original_error"], "simulated state publication failure"
+        )
+        self.assertIn("simulated state publication failure", result["error"])
+        self.assertNotIn(
+            "simulated supplemental state observation failure", result["error"]
+        )
+        self.assertEqual(
+            result["active_commit_inspection_error"],
+            "simulated supplemental state observation failure",
+        )
+        self.assertTrue(result["transaction"]["present"])
+        self.assertFalse(result["transaction"]["finalized"])
+        self.assertEqual(
+            result["antigravity_plugin"]["status"], "not_attempted"
+        )
+        self.assertEqual(
+            result["antigravity_plugin"]["reason"], "local_failure"
+        )
+        self.assertEqual(fixture.calls, [])
+        self.assertFalse(result["antigravity_mutation_attempted"])
+
+    def test_uninstall_and_status_protected_contracts(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-protected"
+        )
+        plugin_before = snapshot_tree(plugin_dir)
+        local_before = self._local_snapshot(home, data_root)
+        runner = self._admin_runner(fixture)
+        with patch.object(self.mod.subprocess, "run", side_effect=runner):
+            status = self.mod.check_status(
+                home=home,
+                repo_root=self.repo,
+                agy_bin="/fake/agy",
+                skip_agy_plugin=False,
+            )
+        self.assertEqual(status["antigravity"]["status"], "synchronized")
+        self.assertEqual(status["antigravity"]["identity"], "verified")
+        self.assertEqual(status["antigravity"]["content"], "matching")
+        self.assertEqual(status["antigravity"]["enabled"], True)
+        self.assertEqual(status["antigravity_plugins"]["status"], "ok")
+        self.assertEqual(self._verbs(fixture), ["list"])
+        self.assertEqual(self._local_snapshot(home, data_root), local_before)
+        self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+
+        fixture.calls.clear()
+        with self.assertRaisesRegex(self.mod.ReleaseError, "--skip-agy"):
+            self.mod.uninstall_all(
+                home=home,
+                repo_root=self.repo,
+                skip_agy_plugin=False,
+                agy_bin="/fake/agy",
+            )
+        self.assertEqual(fixture.calls, [])
+        self.assertEqual(self._local_snapshot(home, data_root), local_before)
+        uninstalled = self.mod.uninstall_all(
+            home=home,
+            repo_root=self.repo,
+            skip_agy_plugin=True,
+        )
+        self.assertTrue(uninstalled["ok"])
+        self.assertEqual(uninstalled["antigravity_plugin"]["status"], "skipped_by_flag")
+        self.assertEqual(fixture.calls, [])
+        self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+        self.assertTrue((data_root / "releases" / self.sha1).is_dir())
+        self.assertFalse((data_root / "state.json").exists())
+        self.assertFalse(os.path.lexists(data_root / "current"))
+
+    def test_recover_remains_local_only_without_administrative_calls(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-recover"
+        )
+        self._publish_pending_journal(data_root)
+        plugin_before = snapshot_tree(plugin_dir)
+        state_before = (data_root / "state.json").read_bytes()
+        current_before = os.readlink(data_root / "current")
+        runner = self._admin_runner(fixture, admin=self._forbid_admin)
+        with patch.object(self.mod.subprocess, "run", side_effect=runner):
+            classification = self.mod.classify_recovery(
+                home=home, repo_root=self.repo
+            )
+            execution = self.mod.execute_recovery(
+                home=home, repo_root=self.repo
+            )
+        self.assertEqual(
+            classification["journal"]["classification"], "valid"
+        )
+        self.assertEqual(
+            classification["action"], self.mod.RECOVERY_ACTION_FINALIZE
+        )
+        self.assertTrue(execution["ok"])
+        self.assertEqual(execution["action"], self.mod.RECOVERY_ACTION_FINALIZE)
+        self.assertTrue(execution["finalized"])
+        self.assertFalse((data_root / "transaction.json").exists())
+        self.assertEqual((data_root / "state.json").read_bytes(), state_before)
+        self.assertEqual(os.readlink(data_root / "current"), current_before)
+        self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+        self.assertEqual(fixture.calls, [])
+
+    def test_standalone_sync_agy_still_fails_when_agy_is_unavailable(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-standalone-unavailable"
+        )
+        before_local = self._local_snapshot(home, data_root)
+        which_calls = []
+
+        def which(name):
+            which_calls.append(name)
+            return None
+
+        runner = self._admin_runner(fixture, admin=self._forbid_admin)
+        with patch.object(
+            self.mod.subprocess, "run", side_effect=runner
+        ), patch.object(self.mod.shutil, "which", side_effect=which):
+            result = self.mod.sync_agy(
+                home=home,
+                repo_root=self.repo,
+                agy_bin=None,
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["reason"], "antigravity_unavailable")
+        self.assertEqual(
+            result["administrative"]["initial_listing"],
+            {
+                "status": "skipped_missing_agy",
+                "command": ["agy", "plugin", "list", "--json"],
+            },
+        )
+        self.assertEqual(which_calls, ["agy"])
+        self.assertEqual(fixture.calls, [])
+        self.assertEqual(self._local_snapshot(home, data_root), before_local)
+
+    def test_lifecycle_preserves_call_and_timeout_limits(self):
+        home, _data_root, _plugin, fixture = self._prepare_local_home(
+            "home-limits", plugin=None
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        result = self._lifecycle(
+            "upgrade", home=home, agy=fixture, commit=sha2
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(fixture.calls), 3)
+        self.assertEqual(self._verbs(fixture), ["list", "install", "list"])
+        self.assertEqual(self._verbs(fixture).count("install"), 1)
+        for argv, kwargs in fixture.calls:
+            self.assertEqual(kwargs["timeout"], 30)
+            self.assertNotIn("uninstall", argv)
+            self.assertNotIn("enable", argv)
+        self.assertEqual(
+            fixture.calls[1][0][1:3], ["plugin", "install"]
+        )
+
+    def test_rollback_synchronizes_without_development_checkout(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-rollback-no-checkout"
+        )
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        upgraded = self._lifecycle(
+            "upgrade",
+            home=home,
+            agy=fixture,
+            commit=sha2,
+            skip_agy_plugin=True,
+        )
+        self.assertTrue(upgraded["ok"])
+        self._copy_release_to(data_root, sha2, plugin_dir)
+        removed_repo = self.root / "removed-repo"
+        self.repo.rename(removed_repo)
+        self.assertFalse(self.repo.exists())
+        result = self._lifecycle(
+            "rollback",
+            home=home,
+            agy=fixture,
+            repo_root=removed_repo,
+        )
+        self._assert_lifecycle_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertEqual(result["active_commit"], self.sha1)
+        self.assertEqual(result["state"]["active_commit"], self.sha1)
+        self.assertEqual(result["state"]["previous_commit"], sha2)
+        self.assertFalse((data_root / "transaction.json").exists())
+        agy = result["antigravity_plugin"]
+        self.assertEqual(agy["status"], "synchronized")
+        self.assertEqual(agy["action"], "replace")
+        self.assertEqual(
+            fixture.calls[1][0][3],
+            str(data_root / "releases" / self.sha1),
+        )
+        self.assertEqual(
+            (plugin_dir / "README.txt").read_text(encoding="utf-8"), "v1\n"
+        )
+        self.assertFalse(self.repo.exists())
 
 
 if __name__ == "__main__":

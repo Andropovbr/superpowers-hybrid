@@ -75,6 +75,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MODE_RE = re.compile(r"^(?:0644|0755)$")
 AGY_COMMAND_TIMEOUT_SECONDS = 30
 ANTIGRAVITY_PLUGIN_PATH_PARTS = (".gemini", "config", "plugins", PLUGIN_NAME)
+EMPTY_AGY_BIN_ERROR = "Explicit Antigravity executable path is empty"
 
 
 class ReleaseError(RuntimeError):
@@ -769,8 +770,8 @@ def _targets(home: Path, bin_dir: Path | None, config_home: Path) -> tuple[Path,
 def _require_skip_agy(skip_agy_plugin: bool) -> None:
     if not skip_agy_plugin:
         raise ReleaseError(
-            "Stable lifecycle operations require --skip-agy (--skip-agy-plugin) "
-            "until Antigravity integration is completed in stage D."
+            "Uninstall requires --skip-agy (--skip-agy-plugin) until Antigravity "
+            "uninstall integration is implemented in stage D."
         )
 
 
@@ -3949,8 +3950,40 @@ def _inspect_managed_link(link_path: Path, spec: dict) -> dict:
     return info
 
 
+def _default_agy_nonabsence_error() -> str | None:
+    """Return an error unless PATH positively confirms no default agy entry."""
+    path_value = os.environ.get("PATH", os.defpath)
+    for raw_dir in path_value.split(os.pathsep):
+        directory = raw_dir or os.curdir
+        candidate = os.path.join(directory, "agy")
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return f"Cannot inspect Antigravity executable path {candidate}: {exc}"
+        try:
+            st = os.stat(candidate)
+        except OSError as exc:
+            return (
+                f"Antigravity executable path {candidate} cannot be resolved: "
+                f"{exc}"
+            )
+        if stat.S_ISREG(st.st_mode) and os.access(candidate, os.X_OK):
+            continue
+        return f"Antigravity executable path {candidate} is not executable"
+    return None
+
+
 def _run_agy(agy_bin: str | None, args: list[str], *, dry_run: bool, home: Path | None) -> dict:
-    resolved = agy_bin or shutil.which("agy")
+    if agy_bin is not None and not agy_bin:
+        return {
+            "status": "error",
+            "command": [agy_bin, *args],
+            "error": EMPTY_AGY_BIN_ERROR,
+            "stderr": EMPTY_AGY_BIN_ERROR,
+        }
+    resolved = agy_bin if agy_bin is not None else shutil.which("agy")
     if not resolved:
         return {"status": "skipped_missing_agy", "command": ["agy", *args]}
     cmd = [resolved, *args]
@@ -4400,11 +4433,34 @@ def sync_agy(
             administrative=administrative,
         )
 
-    resolved_agy = agy_bin if agy_bin is not None else shutil.which("agy")
+    if agy_bin is not None:
+        resolved_agy = agy_bin
+        agy_resolution_error = None
+    else:
+        resolved_agy = shutil.which("agy")
+        agy_resolution_error = (
+            None
+            if resolved_agy is not None
+            else _default_agy_nonabsence_error()
+        )
     agy_home = home_dir if home is not None else None
 
     def run_agy(args: list[str]) -> dict:
+        if agy_bin is not None and not agy_bin:
+            return {
+                "status": "error",
+                "command": [agy_bin, *args],
+                "error": EMPTY_AGY_BIN_ERROR,
+                "stderr": EMPTY_AGY_BIN_ERROR,
+            }
         if resolved_agy is None:
+            if agy_resolution_error is not None:
+                return {
+                    "status": "error",
+                    "command": ["agy", *args],
+                    "error": agy_resolution_error,
+                    "stderr": agy_resolution_error,
+                }
             return {"status": "skipped_missing_agy", "command": ["agy", *args]}
         return _run_agy(resolved_agy, args, dry_run=False, home=agy_home)
 
@@ -4577,6 +4633,287 @@ def sync_agy(
         release=release,
         administrative=administrative,
     )
+
+
+def _inspect_validated_active_commit(
+    *, home: Path | None, env: Mapping[str, str] | None
+) -> tuple[str | None, str | None]:
+    """Observe the active validated release without masking local diagnostics."""
+    try:
+        data_root = resolve_data_root(home=home, env=env)
+        state_info = _inspect_state(data_root)
+        kind = state_info.get("kind")
+        if kind == "inspection_error":
+            return None, state_info.get("error") or "cannot inspect state file"
+        if kind != "valid":
+            return None, None
+        state = state_info.get("state")
+        if not isinstance(state, dict):
+            return None, None
+        active = state.get("active_commit")
+        if not isinstance(active, str) or not active:
+            return None, None
+        pointer = _classify_current_pointer(_current_path(data_root))
+        if pointer.get("kind") == "inspection_error":
+            return None, pointer.get("error") or "cannot inspect current pointer"
+        if pointer.get("kind") != "owned" or pointer.get("commit") != active:
+            return None, None
+        release_dir, manifest_path = release_paths(data_root, active)
+        validate_release(release_dir, manifest_path, expected_commit=active)
+    except Exception as exc:
+        return None, str(exc)
+    return active, None
+
+
+def _combined_local_changes(*states: bool | None) -> bool | None:
+    """Combine persistent-change evidence using three-valued logic."""
+    if any(state is True for state in states):
+        return True
+    if any(state is None for state in states):
+        return None
+    return False
+
+
+def _journal_temp_entries(data_root: Path) -> set[str] | None:
+    """List journal temporary entry names without inspecting their contents."""
+    try:
+        entries = list(data_root.iterdir())
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+    return {
+        entry.name
+        for entry in entries
+        if entry.name.startswith(".transaction.json.tmp-")
+    }
+
+
+def _journal_temp_local_changed(
+    data_root: Path, pre_existing: set[str] | None
+) -> bool | None:
+    """Confirm whether this operation left a new unpublished journal temp."""
+    current = _journal_temp_entries(data_root)
+    if current is None:
+        return None
+    if pre_existing is None:
+        return None if current else False
+    return bool(current - pre_existing)
+
+
+def _switch_local_changed(
+    switch_result: dict, data_root: Path
+) -> bool | None:
+    """Derive persistent local change from an existing switch result."""
+    if switch_result.get("ok") is True:
+        return not bool(switch_result.get("no_op", False))
+    stage = switch_result.get("failure_stage")
+    transaction = switch_result.get("transaction")
+    if not isinstance(transaction, dict):
+        transaction = {}
+    if stage == "transaction_preparation":
+        return False
+    if stage in ("journal_publication", "journal_publication_contract"):
+        present = transaction.get("present")
+        if present is True:
+            return True
+        temp_changed = _journal_temp_local_changed(
+            data_root, switch_result.get("_pre_existing_journal_temps")
+        )
+        if temp_changed is True:
+            return True
+        if present is None or temp_changed is None:
+            return None
+        return False
+    changes: list[bool | None] = []
+    present = transaction.get("present")
+    if present is True:
+        changes.append(True)
+    elif present is None:
+        changes.append(None)
+    current = switch_result.get("current_entry")
+    if isinstance(current, dict) and "observation" in current:
+        if current.get("observation") != "observed":
+            changes.append(None)
+        elif (
+            current.get("matches_attempted_target")
+            and not current.get("matches_previous_target")
+        ):
+            changes.append(True)
+        elif current.get("matches_previous_target"):
+            changes.append(False)
+        else:
+            changes.append(True)
+    state = switch_result.get("state_entry")
+    observed = state.get("observed") if isinstance(state, dict) else None
+    if isinstance(observed, dict):
+        if observed.get("observation") != "observed":
+            changes.append(None)
+        elif (
+            observed.get("bytes_match_attempted")
+            and not observed.get("bytes_match_previous")
+        ):
+            changes.append(True)
+        elif observed.get("bytes_match_previous"):
+            changes.append(False)
+        else:
+            changes.append(True)
+    if not changes:
+        return None
+    return _combined_local_changes(*changes)
+
+
+def _release_temp_entries(data_root: Path, commit: str) -> set[str] | None:
+    """List staging and manifest temporary names for one release commit."""
+    release_dir, _ = release_paths(data_root, commit)
+    try:
+        entries = list(release_dir.parent.iterdir())
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+    prefixes = (f".staging-{commit}-", f".manifest-{commit}-")
+    return {
+        entry.name
+        for entry in entries
+        if entry.name.startswith(prefixes)
+    }
+
+
+def _failed_materialization_local_changed(
+    data_root: Path,
+    commit: str,
+    *,
+    target_status: str,
+    pre_existing_temps: set[str] | None,
+) -> bool | None:
+    """Classify persistent release outcomes after materialization failed."""
+    release_dir, manifest_path = release_paths(data_root, commit)
+    changes: list[bool | None] = []
+    for path in (release_dir, manifest_path):
+        try:
+            exists = _lexists_strict(path)
+        except ReleaseError:
+            changes.append(None)
+        else:
+            if target_status == "available":
+                changes.append(not exists)
+            else:
+                changes.append(exists)
+    current_temps = _release_temp_entries(data_root, commit)
+    if current_temps is None:
+        changes.append(None)
+    elif pre_existing_temps is None:
+        changes.append(None if current_temps else False)
+    else:
+        changes.append(bool(current_temps - pre_existing_temps))
+    return _combined_local_changes(*changes)
+
+
+def _optional_antigravity_absence(
+    agy_result: dict, *, agy_bin: str | None
+) -> bool:
+    """Recognize only default-lookup absence as nonfatal for lifecycle calls."""
+    if agy_bin is not None:
+        return False
+    administrative = agy_result.get("administrative")
+    if not isinstance(administrative, dict):
+        return False
+    initial = administrative.get("initial_listing")
+    before = agy_result.get("before")
+    return bool(
+        agy_result.get("ok") is False
+        and agy_result.get("status") == "unavailable"
+        and agy_result.get("reason") == "antigravity_unavailable"
+        and agy_result.get("action") == "none"
+        and agy_result.get("external_mutation_attempted") is False
+        and isinstance(before, dict)
+        and before.get("status") == "unavailable"
+        and isinstance(initial, dict)
+        and initial.get("status") == "skipped_missing_agy"
+        and administrative.get("installation") is None
+        and administrative.get("subsequent_listing") is None
+    )
+
+
+def _finalize_lifecycle_result(
+    local_result: dict,
+    *,
+    local_changed: bool | None,
+    home: Path | None,
+    bin_dir: Path | None,
+    env: Mapping[str, str] | None,
+    repo_root: Path,
+    agy_bin: str | None,
+    skip_agy_plugin: bool,
+    dry_run: bool,
+) -> dict:
+    """Consolidate completed local lifecycle and optional Antigravity synchronization."""
+    local_ok = local_result.get("ok") is True
+    try:
+        active_commit, active_inspection_error = _inspect_validated_active_commit(
+            home=home, env=env
+        )
+    except Exception as exc:
+        active_commit, active_inspection_error = None, str(exc)
+    optional_absence = False
+    skipped = False
+    if not local_ok:
+        agy_result = _sync_agy_result(
+            ok=False,
+            status="not_attempted",
+            action="none",
+            reason="local_failure",
+            active_commit=active_commit,
+        )
+    elif skip_agy_plugin:
+        agy_result = _sync_agy_result(
+            ok=True,
+            status="skipped_by_flag",
+            action="none",
+            reason="skipped_by_flag",
+            active_commit=active_commit,
+        )
+        skipped = True
+    elif dry_run:
+        agy_result = _sync_agy_result(
+            ok=True,
+            status="dry_run",
+            action="inspect_then_sync_if_required",
+            active_commit=active_commit,
+        )
+    else:
+        agy_result = sync_agy(
+            home=home,
+            bin_dir=bin_dir,
+            env=env,
+            repo_root=repo_root,
+            agy_bin=agy_bin,
+            dry_run=False,
+            skip_agy_plugin=False,
+        )
+        optional_absence = _optional_antigravity_absence(
+            agy_result, agy_bin=agy_bin
+        )
+    result = dict(local_result)
+    result["ok"] = bool(local_ok and (bool(agy_result.get("ok")) or optional_absence))
+    result["local_ok"] = local_ok
+    result["local_changed"] = local_changed
+    if active_commit is not None:
+        result["active_commit"] = active_commit
+    elif local_result.get("active_commit") is not None:
+        result["active_commit"] = local_result["active_commit"]
+    else:
+        result["active_commit"] = agy_result.get("active_commit")
+    if active_inspection_error is not None:
+        result["active_commit_inspection_error"] = active_inspection_error
+    result["antigravity_plugin"] = agy_result
+    result["antigravity_mutation_attempted"] = bool(
+        agy_result.get("external_mutation_attempted")
+    )
+    result["antigravity_skipped"] = skipped
+    result["antigravity_optional_absence"] = optional_absence
+    return result
 
 
 def _switch_preflight(data_root: Path, specs: list[dict]) -> dict:
@@ -5936,7 +6273,8 @@ def _switch_target_failure(
 
 
 def _run_switch(context: dict, target_commit: str, *, dry_run: bool) -> dict:
-    return _perform_release_switch(
+    pre_existing_journal_temps = _journal_temp_entries(context["data_root"])
+    result = _perform_release_switch(
         data_root=context["data_root"],
         state_info=context["state_info"],
         current_info=context["current_info"],
@@ -5944,6 +6282,8 @@ def _run_switch(context: dict, target_commit: str, *, dry_run: bool) -> dict:
         operation=context["command"],
         dry_run=dry_run,
     )
+    result["_pre_existing_journal_temps"] = pre_existing_journal_temps
+    return result
 
 
 def _switch_final_result(
@@ -5989,17 +6329,34 @@ def upgrade_all(
     agy_bin: str | None = None,
     dry_run: bool = False,
 ) -> dict:
-    _require_skip_agy(skip_agy_plugin)
-    del agy_bin
     if repo_root is None:
         repo_root = REPO_ROOT
     repo_root = Path(repo_root)
+
+    def finish(
+        result: dict,
+        *,
+        local_changed: bool | None,
+        dry_run_plan: bool = False,
+    ) -> dict:
+        return _finalize_lifecycle_result(
+            result,
+            local_changed=local_changed,
+            home=home,
+            bin_dir=bin_dir,
+            env=env,
+            repo_root=repo_root,
+            agy_bin=agy_bin,
+            skip_agy_plugin=skip_agy_plugin,
+            dry_run=dry_run_plan,
+        )
+
     selected = resolve_release_commit(repo_root, commit)
     context, failed = _prepare_switch(
         "upgrade", home=home, bin_dir=bin_dir, env=env, repo_root=repo_root
     )
     if failed is not None:
-        return failed
+        return finish(failed, local_changed=False)
 
     state = context["state_info"]["state"]
     active = state["active_commit"]
@@ -6008,26 +6365,42 @@ def upgrade_all(
         error = f"Upgrade target {selected} is {target['status']}"
         if target.get("error"):
             error = f"{error}: {target['error']}"
-        return _switch_target_failure(context, target, error)
+        return finish(
+            _switch_target_failure(context, target, error),
+            local_changed=False,
+        )
 
     if dry_run:
         switch = _run_switch(context, selected, dry_run=True)
-        return _switch_final_result(
-            context, target, _release_entry_from_target(target), switch
+        return finish(
+            _switch_final_result(
+                context, target, _release_entry_from_target(target), switch
+            ),
+            local_changed=False,
+            dry_run_plan=True,
         )
 
     if selected == active:
         if target["status"] != "available":
-            return _switch_target_failure(
-                context,
-                target,
-                f"Active target release {selected} is {target['status']}",
+            return finish(
+                _switch_target_failure(
+                    context,
+                    target,
+                    f"Active target release {selected} is {target['status']}",
+                ),
+                local_changed=False,
             )
         switch = _run_switch(context, selected, dry_run=False)
-        return _switch_final_result(
-            context, target, _release_entry_from_target(target), switch
+        return finish(
+            _switch_final_result(
+                context, target, _release_entry_from_target(target), switch
+            ),
+            local_changed=_switch_local_changed(switch, context["data_root"]),
         )
 
+    pre_existing_release_temps = _release_temp_entries(
+        context["data_root"], selected
+    )
     try:
         materialized = materialize_release(
             repo_root=repo_root,
@@ -6047,11 +6420,19 @@ def upgrade_all(
                 "error": str(exc),
             }
         )
-        return _switch_target_failure(
-            context,
-            failed_target,
-            f"Failed to materialize upgrade target {selected}: {exc}",
-            release_entry=_release_entry_from_target(failed_target),
+        return finish(
+            _switch_target_failure(
+                context,
+                failed_target,
+                f"Failed to materialize upgrade target {selected}: {exc}",
+                release_entry=_release_entry_from_target(failed_target),
+            ),
+            local_changed=_failed_materialization_local_changed(
+                context["data_root"],
+                selected,
+                target_status=target["status"],
+                pre_existing_temps=pre_existing_release_temps,
+            ),
         )
 
     release_entry = _materialized_release_entry(materialized)
@@ -6068,7 +6449,13 @@ def upgrade_all(
         "error": None,
     }
     switch = _run_switch(context, selected, dry_run=False)
-    return _switch_final_result(context, target_entry, release_entry, switch)
+    return finish(
+        _switch_final_result(context, target_entry, release_entry, switch),
+        local_changed=_combined_local_changes(
+            not bool(materialized["reused"]),
+            _switch_local_changed(switch, context["data_root"]),
+        ),
+    )
 
 
 def rollback_all(
@@ -6082,8 +6469,6 @@ def rollback_all(
     agy_bin: str | None = None,
     dry_run: bool = False,
 ) -> dict:
-    _require_skip_agy(skip_agy_plugin)
-    del agy_bin
     if commit is not None and (
         not isinstance(commit, str) or not LOWER_COMMIT_RE.fullmatch(commit)
     ):
@@ -6093,11 +6478,30 @@ def rollback_all(
     if repo_root is None:
         repo_root = REPO_ROOT
     repo_root = Path(repo_root)
+
+    def finish(
+        result: dict,
+        *,
+        local_changed: bool | None,
+        dry_run_plan: bool = False,
+    ) -> dict:
+        return _finalize_lifecycle_result(
+            result,
+            local_changed=local_changed,
+            home=home,
+            bin_dir=bin_dir,
+            env=env,
+            repo_root=repo_root,
+            agy_bin=agy_bin,
+            skip_agy_plugin=skip_agy_plugin,
+            dry_run=dry_run_plan,
+        )
+
     context, failed = _prepare_switch(
         "rollback", home=home, bin_dir=bin_dir, env=env, repo_root=repo_root
     )
     if failed is not None:
-        return failed
+        return finish(failed, local_changed=False)
 
     state = context["state_info"]["state"]
     if commit is None:
@@ -6120,11 +6524,14 @@ def rollback_all(
                     "rollback"
                 ),
             }
-            return _switch_target_failure(
-                context,
-                target_entry,
-                "Rollback target is not recorded: no previous commit is "
-                "recorded in state",
+            return finish(
+                _switch_target_failure(
+                    context,
+                    target_entry,
+                    "Rollback target is not recorded: no previous commit is "
+                    "recorded in state",
+                ),
+                local_changed=False,
             )
         if target_commit == state["active_commit"]:
             history_error = _history_fields(state)["history_error"]
@@ -6146,11 +6553,14 @@ def rollback_all(
                     f"active_commit ({target_commit}); refusing default rollback"
                 ),
             }
-            return _switch_target_failure(
-                context,
-                target_entry,
-                "Rollback target history is redundant: previous commit equals "
-                f"active commit ({target_commit}); refusing default rollback",
+            return finish(
+                _switch_target_failure(
+                    context,
+                    target_entry,
+                    "Rollback target history is redundant: previous commit equals "
+                    f"active commit ({target_commit}); refusing default rollback",
+                ),
+                local_changed=False,
             )
     else:
         target_commit = commit
@@ -6181,11 +6591,14 @@ def rollback_all(
             "prospective": False,
             "error": diagnostic,
         }
-        return _switch_target_failure(
-            context,
-            target_entry,
-            f"Rollback target {target_commit} is "
-            f"{target_status['status']}: {diagnostic}",
+        return finish(
+            _switch_target_failure(
+                context,
+                target_entry,
+                f"Rollback target {target_commit} is "
+                f"{target_status['status']}: {diagnostic}",
+            ),
+            local_changed=False,
         )
 
     target_entry = {
@@ -6202,7 +6615,15 @@ def rollback_all(
     }
     release_entry = _release_entry_from_target(target_entry)
     switch = _run_switch(context, target_commit, dry_run=dry_run)
-    return _switch_final_result(context, target_entry, release_entry, switch)
+    return finish(
+        _switch_final_result(context, target_entry, release_entry, switch),
+        local_changed=(
+            False
+            if dry_run
+            else _switch_local_changed(switch, context["data_root"])
+        ),
+        dry_run_plan=dry_run,
+    )
 
 
 def install_all(
@@ -6218,10 +6639,26 @@ def install_all(
     force: bool = False,
     init_config: bool = False,
 ) -> dict:
-    _require_skip_agy(skip_agy_plugin)
     del force  # --force cannot bypass ownership or integrity checks.
     if repo_root is None:
         repo_root = REPO_ROOT
+    repo_root = Path(repo_root)
+
+    def finish(
+        result: dict, *, local_changed: bool | None
+    ) -> dict:
+        return _finalize_lifecycle_result(
+            result,
+            local_changed=local_changed,
+            home=home,
+            bin_dir=bin_dir,
+            env=env,
+            repo_root=repo_root,
+            agy_bin=agy_bin,
+            skip_agy_plugin=skip_agy_plugin,
+            dry_run=dry_run,
+        )
+
     home_dir, config_home = _resolve_home(home, env)
     data_root = resolve_data_root(home=home, env=env)
     targets = _targets(home_dir, bin_dir, config_home)
@@ -6229,7 +6666,7 @@ def install_all(
     specs = _managed_links(
         targets,
         data_root=data_root,
-        repo_root=Path(repo_root),
+        repo_root=repo_root,
     )
     guard = _transaction_mutation_guard(data_root, "install")
     if guard["blocked"]:
@@ -6261,8 +6698,8 @@ def install_all(
             "warnings": [],
         }
         result["transaction"] = guard["transaction"]
-        return result
-    selected = resolve_release_commit(Path(repo_root), commit)
+        return finish(result, local_changed=False)
+    selected = resolve_release_commit(repo_root, commit)
     current_info = _classify_current(data_root, selected)
     link_plan = _classify_managed_links(specs)
     state_info = _inspect_state(data_root)
@@ -6293,9 +6730,10 @@ def install_all(
             )
         else:
             config_state = "skipped"
+        local_changed = False
     else:
         materialized = materialize_release(
-            repo_root=Path(repo_root), data_root=data_root, commit=selected
+            repo_root=repo_root, data_root=data_root, commit=selected
         )
         config_state = _apply_install_plan(
             current_action=current_action,
@@ -6306,7 +6744,11 @@ def install_all(
             config_init=init_config,
             config_file=config_file,
             state_path=state_path,
-            state_payload=state_plan["state"],
+            state_payload=(
+                state_plan["state"]
+                if state_plan["action"] != "unchanged"
+                else None
+            ),
             previous_state=state_plan["previous"],
         )
         release_result = {
@@ -6317,15 +6759,21 @@ def install_all(
             "reused": materialized["reused"],
             "warnings": materialized["warnings"],
         }
+        local_changed = bool(
+            not materialized["reused"]
+            or current_action
+            or any(item["action"] != "unchanged" for item in link_plan)
+            or state_plan["action"] != "unchanged"
+            or config_state == "created"
+        )
 
-    agy_result = {"status": "skipped_by_flag"}
     result = {"ok": True}
     for item in link_plan:
         result[item["key"]] = {
             "path": str(item["path"]),
             "status": "unchanged" if item["action"] == "unchanged" else "linked",
         }
-    result["antigravity_plugin"] = agy_result
+    result["antigravity_plugin"] = {"status": "skipped_by_flag"}
     result["config"] = {"path": str(config_file), "status": config_state}
     result["current"] = {
         "path": str(current_path),
@@ -6339,7 +6787,7 @@ def install_all(
         "previous_commit": state_plan["state"]["previous_commit"],
     }
     result["release"] = release_result
-    return result
+    return finish(result, local_changed=local_changed)
 
 
 def uninstall_all(

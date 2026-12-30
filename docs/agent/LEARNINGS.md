@@ -263,6 +263,18 @@ Verified through implementation checkpoint `45257dd`.
 - Prefer observing external state over maintaining redundant state that
   can become stale.
 
+SH-01 runs 35–38, scripts/install.py and tests/test_install.py:
+- Compare pre-existing journal and release temp names before attributing
+  residue. Observe release and manifest separately. Confirmed change
+  dominates unknown, including when only one path can be inspected.
+- shutil.which returning None can mean a non-executable PATH entry.
+  Reject explicit empty agy_bin before default lookup or administration.
+  Run 38 independently replayed run 35 probe.py and run 37 review.py.
+- OpenCode refused an external evidence read in run 38 even with the
+  reproduction in the prompt. Direct workers to use inline evidence only.
+For offline smoke fixtures, scripts/smoke_test.py:_escape_root needs writable
+/var/tmp or HOME outside /tmp. A temporary HOME under the worktree passed.
+
 Detailed scope, findings and limitations: `SH-01-ANTIGRAVITY.md`.
 
 Incremental dogfooding learning and residual records remain in private

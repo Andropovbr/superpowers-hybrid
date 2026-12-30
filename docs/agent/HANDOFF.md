@@ -1,6 +1,6 @@
 # Handoff
 
-Updated: 2026-12-24.
+Updated: 2026-12-29.
 
 ## Current work
 
@@ -33,18 +33,17 @@ for experimental evidence, limitations and proposed implementation contracts.
 
 ## Next steps
 
-D.4: offline implementation of Antigravity synchronization.
+D.4.1 through D.4.3 published at debf19a. D.4.4.1 accepted after
+runs 33, 34, 37 and 38. Owner authorized controller review after the run
+38 external read denial. No retry or additional access was required.
+Independent offline regression passed (389 installer, 543 full including
+one expected skip, zero sentinel invocations). See external SH-01 run 38
+independent-validation/ and the scoped lifecycle commit containing this entry.
 
-The proposed subdivision is:
-
-1. Make default regression offline and bound administrative subprocesses.
-2. Inspect plugin identity and verify relevant installed content.
-3. Implement shared synchronization and the independent sync-agy command.
-4. Integrate with install, upgrade, rollback and uninstall.
-5. Review compatibility, cumulative changes and complexity.
-
-Additional D.4 decisions and this subdivision require human approval.
-No D.4 implementation has started.
+Next gate: D.4.4.2 uninstall. Run 33 approved-decisions-d61-d80.md
+groups D-69 through D-74 without individual wording. Use owner handoff
+section 8 and the proposed run 39 plan for explicit Gate 1 confirmation.
+Then D.4.5 consolidated offline qualification.
 
 D.5: controlled real integration validation, separately authorized.
 E: consolidate and simplify implementation, tests and documentation.
@@ -52,10 +51,7 @@ Final SH-01 acceptance, merge and global migration remain pending.
 
 ## Important blockers and limitations
 
-- `tests/test_skill_validation.py` conditionally invokes real agy validation.
-  Do not run unrestricted full regression before addressing this or obtaining
-  explicit approval.
-- The historical Antigravity subprocess wrapper has no execution timeout.
+- Keep SH_RUN_AGY_INTEGRATION=0 for offline regression.
 - Local journal recovery covers upgrade and rollback only.
 - Serial lifecycle operations are assumed; concurrent safety is not established.
 - No proven power-loss durability or whole-installation atomicity.
