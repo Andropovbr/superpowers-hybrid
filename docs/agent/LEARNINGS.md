@@ -272,6 +272,11 @@ SH-01 runs 35–38, scripts/install.py and tests/test_install.py:
   Run 38 independently replayed run 35 probe.py and run 37 review.py.
 - OpenCode refused an external evidence read in run 38 even with the
   reproduction in the prompt. Direct workers to use inline evidence only.
+Runs 40 and 41: exercise uninstall restoration with managed links
+already absent, since link removal can mask reporting errors. Use the
+pre/post observations in scripts/install.py for unlink failures.
+A confirmed persistent change dominates uncertainty. Run 41 probe.py
+covers failed and complete restoration, and post-unlink failures.
 For offline smoke fixtures, scripts/smoke_test.py:_escape_root needs writable
 /var/tmp or HOME outside /tmp. A temporary HOME under the worktree passed.
 

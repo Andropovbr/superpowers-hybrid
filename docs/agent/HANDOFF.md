@@ -40,12 +40,14 @@ Independent offline regression passed (389 installer, 543 full including
 one expected skip, zero sentinel invocations). See external SH-01 run 38
 independent-validation/ and the scoped lifecycle commit containing this entry.
 
-Next gate: D.4.4.2 uninstall. Run 33 approved-decisions-d61-d80.md
-groups D-69 through D-74 without individual wording. Use owner handoff
-section 8 and the proposed run 39 plan for explicit Gate 1 confirmation.
-Then D.4.5 consolidated offline qualification.
+D.4.4.2 and D.4.5 accepted offline after runs 40 and 41. F7 fixed.
+See SH-01/41-uninstall-f7/independent-validation/ for the fault probes,
+end-to-end lifecycle and regressions (405 installer, 559 full including
+one expected skip, zero sentinel calls). The commit containing this entry
+is the uninstall checkpoint.
 
-D.5: controlled real integration validation, separately authorized.
+D.5: separate owner approval pending for real isolated administration.
+See external SH-01/42-real-qualification-proposal/plan.md.
 E: consolidate and simplify implementation, tests and documentation.
 Final SH-01 acceptance, merge and global migration remain pending.
 

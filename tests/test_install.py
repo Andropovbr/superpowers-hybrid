@@ -858,7 +858,7 @@ print("ok")
         )
         self.assertFalse((release_dir / "untracked.txt").exists())
 
-    def test_install_commit_validation_and_uninstall_skip_requirement(self):
+    def test_install_commit_validation_and_uninstall_explicit_skip(self):
         before = snapshot_tree(self.home)
         with self.assertRaises(self.mod.ReleaseError):
             self._install(commit="HEAD")
@@ -868,14 +868,18 @@ print("ok")
         self.assertFalse(self.agy_log.exists())
 
         self._install()
-        before_uninstall = snapshot_tree(self.home)
-        with self.assertRaisesRegex(self.mod.ReleaseError, "--skip-agy"):
-            self.mod.uninstall_all(
-                home=self.home,
-                repo_root=self.repo,
-                agy_bin=str(self.fake_agy),
-            )
-        self.assertEqual(snapshot_tree(self.home), before_uninstall)
+        removed = self.mod.uninstall_all(
+            home=self.home,
+            repo_root=self.repo,
+            skip_agy_plugin=True,
+            agy_bin=str(self.fake_agy),
+        )
+        self.assertTrue(removed["ok"])
+        self.assertEqual(
+            removed["antigravity_plugin"]["status"], "skipped_by_flag"
+        )
+        self.assertEqual(removed["current"]["status"], "removed")
+        self.assertEqual(removed["state"]["status"], "removed")
         self.assertFalse(self.agy_log.exists())
 
     def test_dry_run_does_not_mutate_or_invoke_agy(self):
@@ -13887,9 +13891,11 @@ class StatefulAgyAdministration:
         self.calls = []
         self.list_failures = []
         self.install_failures = []
+        self.uninstall_failures = []
         self.entries_override = None
         self.enabled = True
         self.after_install = None
+        self.after_uninstall = None
 
     def entry(self, **overrides):
         entry = {
@@ -13936,13 +13942,37 @@ class StatefulAgyAdministration:
             }
         )
 
-    def _copy_install_source(self, source):
-        source = Path(source)
+    def fail_next_uninstall(
+        self,
+        *,
+        exit_code=1,
+        stdout="",
+        stderr="uninstall failure",
+        timeout=False,
+        mutate=False,
+        after_uninstall=None,
+    ):
+        self.uninstall_failures.append(
+            {
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "stderr": stderr,
+                "timeout": timeout,
+                "mutate": mutate,
+                "after_uninstall": after_uninstall,
+            }
+        )
+
+    def _remove_plugin(self):
         if os.path.lexists(self.plugin_dir):
             if self.plugin_dir.is_symlink() or self.plugin_dir.is_file():
                 self.plugin_dir.unlink()
             else:
                 shutil.rmtree(self.plugin_dir)
+
+    def _copy_install_source(self, source):
+        source = Path(source)
+        self._remove_plugin()
         self.plugin_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source, self.plugin_dir)
 
@@ -13990,6 +14020,35 @@ class StatefulAgyAdministration:
             if failure["mutate"]:
                 self._copy_install_source(source)
                 hook = failure.get("after_install") or self.after_install
+                if hook is not None:
+                    hook(self)
+            if failure["timeout"]:
+                raise subprocess.TimeoutExpired(
+                    args,
+                    kwargs.get("timeout", 30),
+                    output=failure["stdout"],
+                    stderr=failure["stderr"],
+                )
+            return subprocess.CompletedProcess(
+                args,
+                failure["exit_code"],
+                failure["stdout"],
+                failure["stderr"],
+            )
+        if len(args) >= 4 and args[1:3] == ["plugin", "uninstall"]:
+            failure = (
+                self.uninstall_failures.pop(0)
+                if self.uninstall_failures
+                else None
+            )
+            if failure is None:
+                self._remove_plugin()
+                if self.after_uninstall is not None:
+                    self.after_uninstall(self)
+                return subprocess.CompletedProcess(args, 0, "uninstalled\n", "")
+            if failure["mutate"]:
+                self._remove_plugin()
+                hook = failure.get("after_uninstall") or self.after_uninstall
                 if hook is not None:
                     hook(self)
             if failure["timeout"]:
@@ -15379,24 +15438,29 @@ else:
                 self._sync(dry_run=(case == "dry_run"))
                 self.assertEqual(self._local_snapshot(), before)
 
-    def test_uninstall_still_requires_skip_flag_and_status_skip_behavior(self):
-        with self.assertRaises(self.mod.ReleaseError):
-            self.mod.uninstall_all(
-                home=self.home,
-                repo_root=self.repo,
-                skip_agy_plugin=False,
-            )
-        result = self.mod.check_status(
+    def test_uninstall_explicit_skip_and_status_skip_behavior(self):
+        uninstalled = self.mod.uninstall_all(
+            home=self.home,
+            repo_root=self.repo,
+            skip_agy_plugin=True,
+            agy_bin="/fake/agy",
+        )
+        self.assertTrue(uninstalled["ok"])
+        self.assertEqual(
+            uninstalled["antigravity_plugin"]["status"], "skipped_by_flag"
+        )
+        self.assertEqual(self.agy.calls, [])
+        status = self.mod.check_status(
             home=self.home,
             repo_root=self.repo,
             skip_agy_plugin=True,
             agy_bin="/fake/agy",
         )
         self.assertEqual(
-            result["antigravity_plugins"], {"status": "skipped_by_flag"}
+            status["antigravity_plugins"], {"status": "skipped_by_flag"}
         )
         self.assertEqual(
-            result["antigravity"]["status"], "skipped_by_flag"
+            status["antigravity"]["status"], "skipped_by_flag"
         )
         self.assertEqual(self.agy.calls, [])
 
@@ -15526,6 +15590,16 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self._remove_path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(data_root / "releases" / commit, destination)
+
+    def _write_state_file(self, content, *, data_root):
+        path = data_root / "state.json"
+        text = (
+            json.dumps(content, indent=2) + "\n"
+            if isinstance(content, dict)
+            else content
+        )
+        path.write_text(text, encoding="utf-8")
+        return path
 
     def _prepare_local_home(self, name, *, plugin="synchronized"):
         home = self.root / name
@@ -15668,6 +15742,58 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
             {"initial_listing", "installation", "subsequent_listing"},
         )
         self.assertFalse(agy["local_changed"])
+
+    def _assert_uninstall_fields(self, result):
+        for key in (
+            "ok",
+            "local_ok",
+            "local_changed",
+            "antigravity_plugin",
+            "antigravity_mutation_attempted",
+            "antigravity_skipped",
+            "antigravity_optional_absence",
+        ):
+            self.assertIn(key, result)
+        agy = result["antigravity_plugin"]
+        for key in (
+            "ok",
+            "status",
+            "action",
+            "reason",
+            "active_commit",
+            "local_changed",
+            "external_mutation_attempted",
+            "before",
+            "recheck",
+            "after",
+            "release",
+            "administrative",
+        ):
+            self.assertIn(key, agy)
+        self.assertEqual(
+            set(agy["administrative"]),
+            {
+                "initial_listing",
+                "recheck_listing",
+                "uninstallation",
+                "subsequent_listing",
+            },
+        )
+        self.assertFalse(agy["local_changed"])
+        self.assertEqual(
+            result["antigravity_mutation_attempted"],
+            agy["external_mutation_attempted"],
+        )
+
+    def _assert_local_uninstalled(self, home, data_root):
+        self.assertFalse((data_root / "state.json").exists())
+        self.assertFalse(os.path.lexists(data_root / "current"))
+        for path in self._managed_paths(home).values():
+            self.assertFalse(os.path.lexists(path))
+        self.assertTrue((data_root / "releases" / self.sha1).is_dir())
+        self.assertTrue(
+            (data_root / "releases" / f"{self.sha1}.json").is_file()
+        )
 
     @staticmethod
     def _verbs(fixture):
@@ -18152,27 +18278,41 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
 
         fixture.calls.clear()
-        with self.assertRaisesRegex(self.mod.ReleaseError, "--skip-agy"):
-            self.mod.uninstall_all(
+        with patch.object(self.mod.subprocess, "run", side_effect=runner):
+            uninstalled = self.mod.uninstall_all(
                 home=home,
                 repo_root=self.repo,
                 skip_agy_plugin=False,
                 agy_bin="/fake/agy",
             )
-        self.assertEqual(fixture.calls, [])
-        self.assertEqual(self._local_snapshot(home, data_root), local_before)
-        uninstalled = self.mod.uninstall_all(
-            home=home,
-            repo_root=self.repo,
-            skip_agy_plugin=True,
-        )
         self.assertTrue(uninstalled["ok"])
-        self.assertEqual(uninstalled["antigravity_plugin"]["status"], "skipped_by_flag")
-        self.assertEqual(fixture.calls, [])
-        self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+        self.assertTrue(uninstalled["local_ok"])
+        self.assertEqual(uninstalled["antigravity_plugin"]["status"], "uninstalled")
+        self.assertEqual(self._verbs(fixture), ["list", "list", "uninstall", "list"])
+        self.assertEqual(self._verbs(fixture).count("uninstall"), 1)
+        self.assertFalse(os.path.lexists(plugin_dir))
         self.assertTrue((data_root / "releases" / self.sha1).is_dir())
         self.assertFalse((data_root / "state.json").exists())
         self.assertFalse(os.path.lexists(data_root / "current"))
+        self.assertNotEqual(snapshot_tree(plugin_dir), plugin_before)
+
+        fresh_home, fresh_data, fresh_plugin, fresh_fixture = (
+            self._prepare_local_home("home-protected-skip")
+        )
+        fresh_plugin_before = snapshot_tree(fresh_plugin)
+        skipped = self.mod.uninstall_all(
+            home=fresh_home,
+            repo_root=self.repo,
+            skip_agy_plugin=True,
+            agy_bin="/fake/agy",
+        )
+        self.assertTrue(skipped["ok"])
+        self.assertEqual(skipped["antigravity_plugin"]["status"], "skipped_by_flag")
+        self.assertEqual(fresh_fixture.calls, [])
+        self.assertEqual(snapshot_tree(fresh_plugin), fresh_plugin_before)
+        self.assertTrue((fresh_data / "releases" / self.sha1).is_dir())
+        self.assertFalse((fresh_data / "state.json").exists())
+        self.assertFalse(os.path.lexists(fresh_data / "current"))
 
     def test_recover_remains_local_only_without_administrative_calls(self):
         home, data_root, plugin_dir, fixture = self._prepare_local_home(
@@ -18301,6 +18441,1401 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
             (plugin_dir / "README.txt").read_text(encoding="utf-8"), "v1\n"
         )
         self.assertFalse(self.repo.exists())
+
+    def test_uninstall_allows_verified_synchronized_divergent_and_disabled(self):
+        expected_before = {
+            "synchronized": "synchronized",
+            "out_of_sync": "out_of_sync",
+            "disabled": "disabled",
+        }
+        for case in ("synchronized", "out_of_sync", "disabled"):
+            with self.subTest(case=case):
+                home, data_root, plugin_dir, fixture = (
+                    self._prepare_local_home(f"home-uninstall-{case}")
+                )
+                if case == "out_of_sync":
+                    (plugin_dir / "plugin.json").write_text(
+                        "changed\n", encoding="utf-8"
+                    )
+                elif case == "disabled":
+                    fixture.enabled = False
+                persistent = home / ".gemini" / "antigravity" / "data.txt"
+                persistent.parent.mkdir(parents=True, exist_ok=True)
+                persistent.write_text("keep\n", encoding="utf-8")
+                result = self._lifecycle("uninstall", home=home, agy=fixture)
+                self._assert_uninstall_fields(result)
+                self.assertTrue(result["ok"])
+                self.assertTrue(result["local_ok"])
+                self.assertTrue(result["local_changed"])
+                self.assertFalse(result["antigravity_skipped"])
+                self.assertFalse(result["antigravity_optional_absence"])
+                self.assertTrue(result["antigravity_mutation_attempted"])
+                self._assert_local_uninstalled(home, data_root)
+                self.assertFalse(os.path.lexists(plugin_dir))
+                self.assertEqual(
+                    persistent.read_text(encoding="utf-8"), "keep\n"
+                )
+                self.assertFalse((plugin_dir / "persistent.txt").exists())
+                self.assertEqual(
+                    self._verbs(fixture), ["list", "list", "uninstall", "list"]
+                )
+                self.assertEqual(self._verbs(fixture).count("uninstall"), 1)
+                uninstall_call = fixture.calls[2]
+                self.assertEqual(
+                    uninstall_call[0],
+                    [
+                        "/fake/agy",
+                        "plugin",
+                        "uninstall",
+                        "superpowers-hybrid",
+                    ],
+                )
+                for _argv, kwargs in fixture.calls:
+                    self.assertEqual(kwargs["timeout"], 30)
+                    submitted = kwargs["env"]
+                    self.assertEqual(
+                        submitted["HOME"], str(home.resolve())
+                    )
+                    self.assertFalse(
+                        any(key.startswith("XDG_") for key in submitted)
+                    )
+                    self.assertNotIn("GEMINI_HOME", submitted)
+                agy = result["antigravity_plugin"]
+                self.assertTrue(agy["ok"])
+                self.assertEqual(agy["status"], "uninstalled")
+                self.assertEqual(agy["action"], "uninstall")
+                self.assertIsNone(agy["reason"])
+                self.assertTrue(agy["external_mutation_attempted"])
+                self.assertEqual(
+                    agy["before"]["status"], expected_before[case]
+                )
+                self.assertEqual(agy["before"]["identity"], "verified")
+                self.assertEqual(
+                    agy["before"]["enabled"], case != "disabled"
+                )
+                self.assertEqual(
+                    agy["recheck"]["status"], expected_before[case]
+                )
+                self.assertEqual(agy["recheck"]["identity"], "verified")
+                self.assertEqual(agy["after"]["status"], "not_installed")
+                self.assertEqual(
+                    agy["administrative"]["initial_listing"]["status"], "ok"
+                )
+                self.assertEqual(
+                    agy["administrative"]["recheck_listing"]["status"], "ok"
+                )
+                self.assertEqual(
+                    agy["administrative"]["uninstallation"]["status"], "ok"
+                )
+                self.assertEqual(
+                    agy["administrative"]["subsequent_listing"]["status"],
+                    "ok",
+                )
+
+    def test_uninstall_cli_success_and_external_failure_exit_codes(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-uninstall-cli"
+        )
+        code, out, err = self._run_cli(
+            [
+                "uninstall",
+                "--home",
+                str(home),
+                "--agy-bin",
+                "/fake/agy",
+            ],
+            agy=fixture,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self._assert_uninstall_fields(payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["local_ok"])
+        self.assertEqual(
+            payload["antigravity_plugin"]["status"], "uninstalled"
+        )
+        self._assert_local_uninstalled(home, data_root)
+        self.assertFalse(os.path.lexists(plugin_dir))
+        self.assertEqual(
+            self._verbs(fixture), ["list", "list", "uninstall", "list"]
+        )
+
+        failed_home, failed_data, failed_plugin, failed_fixture = (
+            self._prepare_local_home("home-uninstall-cli-failure")
+        )
+        failed_fixture.fail_next_uninstall(exit_code=1, mutate=False)
+        code, out, err = self._run_cli(
+            [
+                "uninstall",
+                "--home",
+                str(failed_home),
+                "--agy-bin",
+                "/fake/agy",
+            ],
+            agy=failed_fixture,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self._assert_uninstall_fields(payload)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["local_ok"])
+        self._assert_local_uninstalled(failed_home, failed_data)
+        self.assertTrue(failed_plugin.is_dir())
+        agy = payload["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["action"], "uninstall")
+        self.assertEqual(agy["reason"], "uninstallation_failed")
+        self.assertTrue(agy["external_mutation_attempted"])
+
+    def test_uninstall_cli_skip_aliases_and_dry_run_make_no_calls(self):
+        parser = self.mod.build_parser()
+        for flag in ("--skip-agy", "--skip-agy-plugin"):
+            self.assertTrue(
+                parser.parse_args(["uninstall", flag]).skip_agy_plugin
+            )
+        for flag in ("--skip-agy", "--skip-agy-plugin"):
+            with self.subTest(flag=flag):
+                home, data_root, _plugin, fixture = (
+                    self._prepare_local_home(f"home-cli-skip-{flag}")
+                )
+                code, out, err = self._run_cli(
+                    [
+                        "uninstall",
+                        "--home",
+                        str(home),
+                        "--agy-bin",
+                        "/fake/agy",
+                        flag,
+                    ],
+                    agy=fixture,
+                    admin=self._forbid_admin,
+                    which=self._forbid_admin,
+                )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                payload = json.loads(out)
+                self._assert_uninstall_fields(payload)
+                self.assertTrue(payload["ok"])
+                self.assertTrue(payload["antigravity_skipped"])
+                self.assertFalse(payload["antigravity_mutation_attempted"])
+                self.assertEqual(
+                    payload["antigravity_plugin"]["status"],
+                    "skipped_by_flag",
+                )
+                self._assert_local_uninstalled(home, data_root)
+                self.assertEqual(fixture.calls, [])
+
+        dry_home, dry_data, _plugin, dry_fixture = (
+            self._prepare_local_home("home-cli-dry-uninstall")
+        )
+        before = self._local_snapshot(dry_home, dry_data)
+        code, out, err = self._run_cli(
+            [
+                "uninstall",
+                "--home",
+                str(dry_home),
+                "--agy-bin",
+                "/fake/agy",
+                "--dry-run",
+            ],
+            agy=dry_fixture,
+            admin=self._forbid_admin,
+            which=self._forbid_admin,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self._assert_uninstall_fields(payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["local_ok"])
+        self.assertFalse(payload["local_changed"])
+        self.assertFalse(payload["antigravity_skipped"])
+        self.assertFalse(payload["antigravity_mutation_attempted"])
+        agy = payload["antigravity_plugin"]
+        self.assertEqual(agy["status"], "dry_run")
+        self.assertEqual(agy["action"], "inspect_then_uninstall_if_present")
+        self.assertIsNone(agy["before"])
+        self.assertIsNone(agy["recheck"])
+        self.assertIsNone(agy["after"])
+        self.assertEqual(
+            agy["administrative"],
+            {
+                "initial_listing": None,
+                "recheck_listing": None,
+                "uninstallation": None,
+                "subsequent_listing": None,
+            },
+        )
+        self.assertEqual(self._local_snapshot(dry_home, dry_data), before)
+        self.assertEqual(dry_fixture.calls, [])
+
+    def test_uninstall_verified_absence_is_idempotent_success(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-uninstall-absent", plugin=None
+        )
+        result = self._lifecycle("uninstall", home=home, agy=fixture)
+        self._assert_uninstall_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        self.assertFalse(result["antigravity_optional_absence"])
+        self._assert_local_uninstalled(home, data_root)
+        self.assertFalse(os.path.lexists(plugin_dir))
+        self.assertEqual(self._verbs(fixture), ["list", "list"])
+        agy = result["antigravity_plugin"]
+        self.assertTrue(agy["ok"])
+        self.assertEqual(agy["status"], "not_installed")
+        self.assertEqual(agy["action"], "none")
+        self.assertEqual(agy["reason"], "already_absent")
+        self.assertFalse(agy["external_mutation_attempted"])
+        self.assertEqual(agy["before"]["status"], "not_installed")
+        self.assertEqual(agy["recheck"]["status"], "not_installed")
+        self.assertIsNone(agy["after"])
+        self.assertIsNone(agy["administrative"]["uninstallation"])
+        self.assertIsNone(agy["administrative"]["subsequent_listing"])
+
+        again_fixture = StatefulAgyAdministration(plugin_dir)
+        before_local = self._local_snapshot(home, data_root)
+        again = self._lifecycle("uninstall", home=home, agy=again_fixture)
+        self._assert_uninstall_fields(again)
+        self.assertTrue(again["ok"])
+        self.assertTrue(again["local_ok"])
+        self.assertFalse(again["local_changed"])
+        self.assertEqual(
+            again["antigravity_plugin"]["status"], "not_installed"
+        )
+        self.assertEqual(self._verbs(again_fixture), ["list", "list"])
+        self.assertFalse(os.path.lexists(data_root / "current"))
+        self.assertFalse((data_root / "state.json").exists())
+        self.assertTrue((data_root / "releases" / self.sha1).is_dir())
+        self.assertEqual(self._local_snapshot(home, data_root), before_local)
+
+    def test_uninstall_blocks_initial_unverified_or_unreadable_identity(self):
+        cases = (
+            "ambiguous_duplicate",
+            "source_other",
+            "wrong_path",
+            "invalid_enabled",
+            "missing_version",
+            "residual_path",
+            "unsafe_symlink",
+            "listing_malformed",
+            "listing_nonzero",
+            "listing_timeout",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                home, data_root, plugin_dir, fixture = (
+                    self._prepare_local_home(f"home-uninstall-block-{case}")
+                )
+                external = None
+                if case == "ambiguous_duplicate":
+                    fixture.entries_override = [
+                        fixture.entry(),
+                        fixture.entry(),
+                    ]
+                    expected_status = "blocked"
+                    expected_reason = "plugin_unverified"
+                elif case == "source_other":
+                    fixture.entries_override = [
+                        fixture.entry(source="other")
+                    ]
+                    expected_status = "blocked"
+                    expected_reason = "plugin_unverified"
+                elif case == "wrong_path":
+                    fixture.entries_override = [
+                        fixture.entry(path="/tmp/untrusted-plugin")
+                    ]
+                    expected_status = "blocked"
+                    expected_reason = "plugin_unverified"
+                elif case == "invalid_enabled":
+                    fixture.entries_override = [
+                        fixture.entry(enabled="yes")
+                    ]
+                    expected_status = "blocked"
+                    expected_reason = "plugin_unverified"
+                elif case == "missing_version":
+                    fixture.entries_override = [
+                        fixture.entry(version="")
+                    ]
+                    expected_status = "blocked"
+                    expected_reason = "plugin_unverified"
+                elif case == "residual_path":
+                    fixture.entries_override = []
+                    expected_status = "blocked"
+                    expected_reason = "plugin_unverified"
+                elif case == "unsafe_symlink":
+                    self._remove_path(plugin_dir)
+                    external = self.root / f"unsafe-{case}"
+                    external.mkdir()
+                    (external / "plugin.json").write_text(
+                        "{}\n", encoding="utf-8"
+                    )
+                    plugin_dir.symlink_to(external)
+                    expected_status = "blocked"
+                    expected_reason = "plugin_unverified"
+                elif case == "listing_malformed":
+                    fixture.fail_next_list(
+                        exit_code=0, stdout="{invalid", stderr=""
+                    )
+                    expected_status = "blocked"
+                    expected_reason = "plugin_unverified"
+                elif case == "listing_nonzero":
+                    fixture.fail_next_list(
+                        exit_code=2, stdout="", stderr="list failed"
+                    )
+                    expected_status = "error"
+                    expected_reason = "antigravity_listing_failed"
+                else:
+                    fixture.fail_next_list(
+                        timeout=True, stdout="partial", stderr="slow"
+                    )
+                    expected_status = "error"
+                    expected_reason = "antigravity_listing_timeout"
+                plugin_before = snapshot_tree(plugin_dir)
+                external_before = (
+                    snapshot_tree(external) if external is not None else None
+                )
+                result = self._lifecycle("uninstall", home=home, agy=fixture)
+                self._assert_uninstall_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["local_ok"])
+                self.assertTrue(result["local_changed"])
+                self.assertFalse(result["antigravity_mutation_attempted"])
+                self.assertFalse(result["antigravity_optional_absence"])
+                self._assert_local_uninstalled(home, data_root)
+                self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+                if external is not None:
+                    self.assertEqual(snapshot_tree(external), external_before)
+                self.assertEqual(self._verbs(fixture), ["list"])
+                self.assertNotIn("uninstall", self._verbs(fixture))
+                agy = result["antigravity_plugin"]
+                self.assertFalse(agy["ok"])
+                self.assertEqual(agy["status"], expected_status)
+                self.assertEqual(agy["action"], "none")
+                self.assertEqual(agy["reason"], expected_reason)
+                self.assertFalse(agy["external_mutation_attempted"])
+                self.assertIsNotNone(agy["before"])
+                if expected_status == "error":
+                    self.assertEqual(agy["before"]["status"], "error")
+                else:
+                    self.assertEqual(
+                        agy["before"]["status"], "unverified"
+                    )
+                self.assertIsNone(agy["recheck"])
+                self.assertIsNone(agy["after"])
+                self.assertIsNotNone(
+                    agy["administrative"]["initial_listing"]
+                )
+                self.assertIsNone(
+                    agy["administrative"]["recheck_listing"]
+                )
+                self.assertIsNone(agy["administrative"]["uninstallation"])
+                self.assertIsNone(
+                    agy["administrative"]["subsequent_listing"]
+                )
+                if case == "listing_timeout":
+                    self.assertTrue(
+                        agy["administrative"]["initial_listing"]["timed_out"]
+                    )
+                    self.assertEqual(
+                        agy["administrative"]["initial_listing"][
+                            "timeout_seconds"
+                        ],
+                        30,
+                    )
+
+    def test_uninstall_blocks_changed_identity_after_local_completion(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-uninstall-stale-appear", plugin=None
+        )
+        list_calls = {"count": 0}
+
+        def appearing_admin(args, **kwargs):
+            if list(args[1:]) == ["plugin", "list", "--json"]:
+                list_calls["count"] += 1
+                if list_calls["count"] == 2:
+                    self._copy_release_to(data_root, self.sha1, plugin_dir)
+            return fixture.run(args, **kwargs)
+
+        result = self._lifecycle(
+            "uninstall",
+            home=home,
+            agy=fixture,
+            admin=appearing_admin,
+        )
+        self._assert_uninstall_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self._assert_local_uninstalled(home, data_root)
+        self.assertTrue(plugin_dir.is_dir())
+        self.assertEqual(self._verbs(fixture), ["list", "list"])
+        agy = result["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "blocked")
+        self.assertEqual(agy["action"], "none")
+        self.assertEqual(agy["reason"], "plugin_identity_changed")
+        self.assertEqual(agy["before"]["status"], "not_installed")
+        self.assertEqual(agy["recheck"]["identity"], "verified")
+        self.assertFalse(agy["external_mutation_attempted"])
+
+        home2, data_root2, plugin2, fixture2 = self._prepare_local_home(
+            "home-uninstall-stale-version"
+        )
+        before_plugin = snapshot_tree(plugin2)
+        list_calls2 = {"count": 0}
+
+        def changed_admin(args, **kwargs):
+            if list(args[1:]) == ["plugin", "list", "--json"]:
+                list_calls2["count"] += 1
+                if list_calls2["count"] == 2:
+                    fixture2.entries_override = [
+                        fixture2.entry(version="9.9.9")
+                    ]
+            return fixture2.run(args, **kwargs)
+
+        second = self._lifecycle(
+            "uninstall",
+            home=home2,
+            agy=fixture2,
+            admin=changed_admin,
+        )
+        self._assert_uninstall_fields(second)
+        self.assertFalse(second["ok"])
+        self.assertTrue(second["local_ok"])
+        self._assert_local_uninstalled(home2, data_root2)
+        self.assertEqual(snapshot_tree(plugin2), before_plugin)
+        self.assertEqual(self._verbs(fixture2), ["list", "list"])
+        agy2 = second["antigravity_plugin"]
+        self.assertEqual(agy2["status"], "blocked")
+        self.assertEqual(agy2["reason"], "plugin_identity_changed")
+        self.assertEqual(agy2["before"]["version"], "0.1.0")
+        self.assertEqual(agy2["recheck"]["version"], "9.9.9")
+        self.assertFalse(agy2["external_mutation_attempted"])
+
+    def test_uninstall_blocks_recheck_failure_or_unsafe_identity(self):
+        for case in ("nonzero", "timeout", "unsafe"):
+            with self.subTest(case=case):
+                home, data_root, plugin_dir, fixture = (
+                    self._prepare_local_home(f"home-uninstall-recheck-{case}")
+                )
+                list_calls = {"count": 0}
+                external = self.root / f"recheck-unsafe-{case}"
+
+                def recheck_admin(args, **kwargs):
+                    if list(args[1:]) == ["plugin", "list", "--json"]:
+                        list_calls["count"] += 1
+                        if list_calls["count"] == 2:
+                            if case == "nonzero":
+                                fixture.fail_next_list(
+                                    exit_code=2,
+                                    stdout="",
+                                    stderr="recheck failed",
+                                )
+                            elif case == "timeout":
+                                fixture.fail_next_list(
+                                    timeout=True,
+                                    stdout="partial",
+                                    stderr="slow",
+                                )
+                            else:
+                                self._remove_path(plugin_dir)
+                                external.mkdir()
+                                plugin_dir.symlink_to(external)
+                    return fixture.run(args, **kwargs)
+
+                before_plugin = snapshot_tree(plugin_dir)
+                result = self._lifecycle(
+                    "uninstall",
+                    home=home,
+                    agy=fixture,
+                    admin=recheck_admin,
+                )
+                self._assert_uninstall_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["local_ok"])
+                self._assert_local_uninstalled(home, data_root)
+                self.assertEqual(self._verbs(fixture), ["list", "list"])
+                self.assertNotIn("uninstall", self._verbs(fixture))
+                agy = result["antigravity_plugin"]
+                self.assertFalse(agy["ok"])
+                self.assertEqual(agy["action"], "none")
+                self.assertFalse(agy["external_mutation_attempted"])
+                if case == "nonzero":
+                    self.assertEqual(agy["status"], "error")
+                    self.assertEqual(agy["reason"], "recheck_listing_failed")
+                    self.assertEqual(snapshot_tree(plugin_dir), before_plugin)
+                elif case == "timeout":
+                    self.assertEqual(agy["status"], "error")
+                    self.assertEqual(agy["reason"], "recheck_listing_timeout")
+                    self.assertEqual(snapshot_tree(plugin_dir), before_plugin)
+                else:
+                    self.assertEqual(agy["status"], "blocked")
+                    self.assertEqual(agy["reason"], "plugin_unverified")
+                    self.assertTrue(plugin_dir.is_symlink())
+                    self.assertEqual(
+                        os.readlink(plugin_dir), str(external)
+                    )
+                self.assertIsNone(agy["after"])
+                self.assertIsNone(agy["administrative"]["uninstallation"])
+                self.assertIsNone(
+                    agy["administrative"]["subsequent_listing"]
+                )
+
+    def test_uninstall_absent_executable_versus_invalid_explicit_path(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-uninstall-no-agy"
+        )
+        plugin_before = snapshot_tree(plugin_dir)
+        empty_bin = self.root / "empty-bin-for-uninstall"
+        empty_bin.mkdir()
+        which_calls = []
+
+        def missing_which(name):
+            which_calls.append(name)
+            return None
+
+        with patch.dict(os.environ, {"PATH": str(empty_bin)}):
+            result = self._lifecycle(
+                "uninstall",
+                home=home,
+                agy=fixture,
+                agy_bin=None,
+                which=missing_which,
+                admin=self._forbid_admin,
+            )
+        self._assert_uninstall_fields(result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["local_ok"])
+        self.assertTrue(result["local_changed"])
+        self.assertTrue(result["antigravity_optional_absence"])
+        self.assertFalse(result["antigravity_skipped"])
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        self._assert_local_uninstalled(home, data_root)
+        self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+        self.assertEqual(which_calls, ["agy"])
+        self.assertEqual(fixture.calls, [])
+        agy = result["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "unavailable")
+        self.assertEqual(agy["action"], "none")
+        self.assertEqual(agy["reason"], "antigravity_unavailable")
+        self.assertEqual(agy["before"]["status"], "unavailable")
+        self.assertEqual(
+            agy["administrative"]["initial_listing"],
+            {
+                "status": "skipped_missing_agy",
+                "command": ["agy", "plugin", "list", "--json"],
+            },
+        )
+        self.assertIsNone(agy["recheck"])
+        self.assertIsNone(agy["administrative"]["recheck_listing"])
+        self.assertIsNone(agy["administrative"]["uninstallation"])
+
+        explicit_home, explicit_data, explicit_plugin, explicit_fixture = (
+            self._prepare_local_home("home-uninstall-explicit-missing")
+        )
+        explicit_before = snapshot_tree(explicit_plugin)
+        calls = []
+
+        def missing_admin(args, **kwargs):
+            calls.append(list(args))
+            raise FileNotFoundError("simulated missing explicit executable")
+
+        failed = self._lifecycle(
+            "uninstall",
+            home=explicit_home,
+            agy=explicit_fixture,
+            agy_bin="/explicit/missing/agy",
+            admin=missing_admin,
+        )
+        self._assert_uninstall_fields(failed)
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["local_ok"])
+        self.assertFalse(failed["antigravity_optional_absence"])
+        self.assertFalse(failed["antigravity_mutation_attempted"])
+        self._assert_local_uninstalled(explicit_home, explicit_data)
+        self.assertEqual(snapshot_tree(explicit_plugin), explicit_before)
+        agy = failed["antigravity_plugin"]
+        self.assertFalse(agy["ok"])
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["action"], "none")
+        self.assertEqual(agy["reason"], "antigravity_listing_failed")
+        self.assertEqual(agy["before"]["status"], "error")
+        raw = agy["administrative"]["initial_listing"]
+        self.assertEqual(raw["status"], "error")
+        self.assertEqual(
+            raw["command"],
+            ["/explicit/missing/agy", "plugin", "list", "--json"],
+        )
+        self.assertIn("simulated missing explicit executable", raw["stderr"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(explicit_fixture.calls, [])
+        self.assertIsNone(agy["recheck"])
+        self.assertIsNone(agy["administrative"]["recheck_listing"])
+
+        empty_home, empty_data, empty_plugin, empty_fixture = (
+            self._prepare_local_home("home-uninstall-explicit-empty")
+        )
+        empty_before = snapshot_tree(empty_plugin)
+        empty_which = []
+
+        def recorded_which(name):
+            empty_which.append(name)
+            return "/unexpected/agy"
+
+        empty = self._lifecycle(
+            "uninstall",
+            home=empty_home,
+            agy=empty_fixture,
+            agy_bin="",
+            which=recorded_which,
+            admin=self._forbid_admin,
+        )
+        self._assert_uninstall_fields(empty)
+        self.assertFalse(empty["ok"])
+        self.assertTrue(empty["local_ok"])
+        self.assertFalse(empty["antigravity_optional_absence"])
+        self._assert_local_uninstalled(empty_home, empty_data)
+        self.assertEqual(snapshot_tree(empty_plugin), empty_before)
+        self.assertEqual(empty_which, [])
+        self.assertEqual(empty_fixture.calls, [])
+        agy = empty["antigravity_plugin"]
+        self.assertEqual(agy["status"], "error")
+        self.assertEqual(agy["reason"], "antigravity_listing_failed")
+        raw = agy["administrative"]["initial_listing"]
+        self.assertEqual(raw["command"], ["", "plugin", "list", "--json"])
+        self.assertIn("empty", raw["stderr"].lower())
+
+    def test_uninstall_command_failures_and_post_verification_failures(self):
+        cases = (
+            "nonzero_present",
+            "nonzero_absent",
+            "timeout_present",
+            "timeout_absent",
+            "malformed_post_listing",
+            "listed_but_absent",
+            "retained_plugin_data",
+            "plugin_recreated",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                home, data_root, plugin_dir, fixture = (
+                    self._prepare_local_home(f"home-uninstall-fail-{case}")
+                )
+                admin = None
+                if case in ("nonzero_present", "nonzero_absent"):
+                    fixture.fail_next_uninstall(
+                        exit_code=1,
+                        stdout="uninstall-out",
+                        stderr="uninstall-err",
+                        mutate=case == "nonzero_absent",
+                    )
+                elif case in ("timeout_present", "timeout_absent"):
+                    fixture.fail_next_uninstall(
+                        timeout=True,
+                        stdout="partial",
+                        stderr="slow",
+                        mutate=case == "timeout_absent",
+                    )
+                elif case == "malformed_post_listing":
+                    list_calls = {"count": 0}
+
+                    def malformed_admin(args, **kwargs):
+                        if list(args[1:]) == ["plugin", "list", "--json"]:
+                            list_calls["count"] += 1
+                            if list_calls["count"] == 3:
+                                fixture.fail_next_list(
+                                    exit_code=0,
+                                    stdout="{invalid",
+                                    stderr="",
+                                )
+                        return fixture.run(args, **kwargs)
+
+                    admin = malformed_admin
+                elif case == "listed_but_absent":
+                    def listed_only(active_fixture):
+                        active_fixture.entries_override = [
+                            active_fixture.entry()
+                        ]
+
+                    fixture.after_uninstall = listed_only
+                elif case == "retained_plugin_data":
+                    def retain_data(active_fixture):
+                        active_fixture.entries_override = []
+                        active_fixture.plugin_dir.mkdir(parents=True)
+                        (
+                            active_fixture.plugin_dir / "persistent.txt"
+                        ).write_text("retained\n", encoding="utf-8")
+
+                    fixture.after_uninstall = retain_data
+                else:
+                    def recreate_plugin(active_fixture):
+                        self._copy_release_to(
+                            data_root, self.sha1, active_fixture.plugin_dir
+                        )
+
+                    fixture.after_uninstall = recreate_plugin
+                result = self._lifecycle(
+                    "uninstall", home=home, agy=fixture, admin=admin
+                )
+                self._assert_uninstall_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["local_ok"])
+                self.assertTrue(result["local_changed"])
+                self.assertTrue(result["antigravity_mutation_attempted"])
+                self._assert_local_uninstalled(home, data_root)
+                self.assertEqual(
+                    self._verbs(fixture),
+                    ["list", "list", "uninstall", "list"],
+                )
+                self.assertEqual(self._verbs(fixture).count("uninstall"), 1)
+                agy = result["antigravity_plugin"]
+                self.assertFalse(agy["ok"])
+                self.assertEqual(agy["status"], "error")
+                self.assertEqual(agy["action"], "uninstall")
+                self.assertTrue(agy["external_mutation_attempted"])
+                self.assertIsNotNone(agy["after"])
+                if case in ("nonzero_present", "nonzero_absent"):
+                    self.assertEqual(
+                        agy["reason"], "uninstallation_failed"
+                    )
+                    raw = agy["administrative"]["uninstallation"]
+                    self.assertEqual(raw["status"], "error")
+                    self.assertEqual(raw["exit_code"], 1)
+                    self.assertEqual(raw["stdout"], "uninstall-out")
+                    self.assertEqual(raw["stderr"], "uninstall-err")
+                    if case == "nonzero_present":
+                        self.assertEqual(
+                            agy["after"]["status"], "synchronized"
+                        )
+                        self.assertTrue(plugin_dir.is_dir())
+                    else:
+                        self.assertEqual(
+                            agy["after"]["status"], "not_installed"
+                        )
+                        self.assertFalse(os.path.lexists(plugin_dir))
+                elif case in ("timeout_present", "timeout_absent"):
+                    self.assertEqual(
+                        agy["reason"], "uninstallation_timeout"
+                    )
+                    raw = agy["administrative"]["uninstallation"]
+                    self.assertTrue(raw["timed_out"])
+                    self.assertEqual(raw["timeout_seconds"], 30)
+                    if case == "timeout_present":
+                        self.assertEqual(
+                            agy["after"]["status"], "synchronized"
+                        )
+                        self.assertTrue(plugin_dir.is_dir())
+                    else:
+                        self.assertEqual(
+                            agy["after"]["status"], "not_installed"
+                        )
+                        self.assertFalse(os.path.lexists(plugin_dir))
+                elif case == "malformed_post_listing":
+                    self.assertEqual(
+                        agy["reason"], "post_uninstall_unverified"
+                    )
+                    self.assertEqual(agy["after"]["status"], "unverified")
+                    self.assertEqual(
+                        agy["administrative"]["uninstallation"]["status"],
+                        "ok",
+                    )
+                    self.assertEqual(
+                        agy["administrative"]["subsequent_listing"]["stdout"],
+                        "{invalid",
+                    )
+                    self.assertFalse(os.path.lexists(plugin_dir))
+                elif case == "listed_but_absent":
+                    self.assertEqual(
+                        agy["reason"], "post_uninstall_unverified"
+                    )
+                    self.assertEqual(agy["after"]["status"], "unverified")
+                    self.assertFalse(os.path.lexists(plugin_dir))
+                elif case == "retained_plugin_data":
+                    self.assertEqual(
+                        agy["reason"], "post_uninstall_unverified"
+                    )
+                    self.assertEqual(agy["after"]["status"], "unverified")
+                    self.assertTrue(plugin_dir.is_dir())
+                    self.assertEqual(
+                        (plugin_dir / "persistent.txt").read_text(
+                            encoding="utf-8"
+                        ),
+                        "retained\n",
+                    )
+                else:
+                    self.assertEqual(
+                        agy["reason"], "post_uninstall_synchronized"
+                    )
+                    self.assertEqual(agy["after"]["status"], "synchronized")
+                    self.assertTrue(plugin_dir.is_dir())
+
+    def test_uninstall_manual_retry_with_local_artifacts_absent(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-uninstall-retry-present"
+        )
+        fixture.fail_next_uninstall(exit_code=1, mutate=False)
+        first = self._lifecycle("uninstall", home=home, agy=fixture)
+        self._assert_uninstall_fields(first)
+        self.assertFalse(first["ok"])
+        self.assertTrue(first["local_ok"])
+        self._assert_local_uninstalled(home, data_root)
+        self.assertTrue(plugin_dir.is_dir())
+        self.assertEqual(self._verbs(fixture).count("uninstall"), 1)
+        self.assertEqual(
+            self._verbs(fixture),
+            ["list", "list", "uninstall", "list"],
+        )
+        local_after_failure = self._local_snapshot(home, data_root)
+
+        second = self._lifecycle("uninstall", home=home, agy=fixture)
+        self._assert_uninstall_fields(second)
+        self.assertTrue(second["ok"])
+        self.assertTrue(second["local_ok"])
+        self.assertFalse(second["local_changed"])
+        self.assertTrue(second["antigravity_mutation_attempted"])
+        self._assert_local_uninstalled(home, data_root)
+        self.assertEqual(self._local_snapshot(home, data_root), local_after_failure)
+        self.assertFalse(os.path.lexists(plugin_dir))
+        self.assertEqual(self._verbs(fixture).count("uninstall"), 2)
+        agy = second["antigravity_plugin"]
+        self.assertTrue(agy["ok"])
+        self.assertEqual(agy["status"], "uninstalled")
+        self.assertEqual(agy["action"], "uninstall")
+        self.assertEqual(agy["before"]["identity"], "verified")
+        self.assertEqual(agy["recheck"]["identity"], "verified")
+        self.assertEqual(agy["after"]["status"], "not_installed")
+
+        other_home, other_data, other_plugin, other_fixture = (
+            self._prepare_local_home("home-uninstall-retry-absent")
+        )
+        other_fixture.fail_next_uninstall(exit_code=1, mutate=True)
+        failed = self._lifecycle(
+            "uninstall", home=other_home, agy=other_fixture
+        )
+        self._assert_uninstall_fields(failed)
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["local_ok"])
+        self.assertEqual(
+            failed["antigravity_plugin"]["reason"], "uninstallation_failed"
+        )
+        self.assertEqual(
+            failed["antigravity_plugin"]["after"]["status"], "not_installed"
+        )
+        self._assert_local_uninstalled(other_home, other_data)
+        self.assertFalse(os.path.lexists(other_plugin))
+        self.assertEqual(self._verbs(other_fixture).count("uninstall"), 1)
+
+        retried = self._lifecycle(
+            "uninstall", home=other_home, agy=other_fixture
+        )
+        self._assert_uninstall_fields(retried)
+        self.assertTrue(retried["ok"])
+        self.assertTrue(retried["local_ok"])
+        self.assertFalse(retried["local_changed"])
+        self.assertFalse(retried["antigravity_mutation_attempted"])
+        self._assert_local_uninstalled(other_home, other_data)
+        self.assertEqual(self._verbs(other_fixture).count("uninstall"), 1)
+        self.assertEqual(
+            self._verbs(other_fixture),
+            ["list", "list", "uninstall", "list", "list", "list"],
+        )
+        agy2 = retried["antigravity_plugin"]
+        self.assertTrue(agy2["ok"])
+        self.assertEqual(agy2["status"], "not_installed")
+        self.assertEqual(agy2["action"], "none")
+        self.assertEqual(agy2["reason"], "already_absent")
+
+    def test_uninstall_preflight_and_transaction_blocks_never_call_admin(self):
+        home, data_root, _plugin, fixture = self._prepare_local_home(
+            "home-uninstall-journal-block"
+        )
+        self._publish_pending_journal(data_root)
+        before = self._local_snapshot(home, data_root)
+        result = self._lifecycle(
+            "uninstall",
+            home=home,
+            agy=fixture,
+            admin=self._forbid_admin,
+        )
+        self._assert_uninstall_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertFalse(result["local_changed"])
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        self.assertFalse(result["antigravity_skipped"])
+        self.assertTrue(result["transaction"]["blocked"])
+        self.assertEqual(result["antigravity_plugin"]["status"], "not_attempted")
+        self.assertEqual(
+            result["antigravity_plugin"]["reason"], "local_failure"
+        )
+        self.assertEqual(
+            result["antigravity_plugin"]["administrative"],
+            {
+                "initial_listing": None,
+                "recheck_listing": None,
+                "uninstallation": None,
+                "subsequent_listing": None,
+            },
+        )
+        self.assertEqual(fixture.calls, [])
+        self.assertEqual(self._local_snapshot(home, data_root), before)
+
+        for state_case in ("invalid", "divergent"):
+            with self.subTest(state_case=state_case):
+                bad_home, bad_data, _plugin, bad_fixture = (
+                    self._prepare_local_home(
+                        f"home-uninstall-state-{state_case}"
+                    )
+                )
+                state_path = bad_data / "state.json"
+                if state_case == "invalid":
+                    state_path.write_text("{invalid\n", encoding="utf-8")
+                else:
+                    self._write_state_file(
+                        {
+                            "schema_version": 1,
+                            "active_commit": "2" * 40,
+                            "previous_commit": None,
+                        },
+                        data_root=bad_data,
+                    )
+                before_bad = self._local_snapshot(bad_home, bad_data)
+                bad = self._lifecycle(
+                    "uninstall",
+                    home=bad_home,
+                    agy=bad_fixture,
+                    admin=self._forbid_admin,
+                )
+                self._assert_uninstall_fields(bad)
+                self.assertFalse(bad["ok"])
+                self.assertFalse(bad["local_ok"])
+                self.assertFalse(bad["antigravity_mutation_attempted"])
+                self.assertEqual(
+                    bad["antigravity_plugin"]["status"], "not_attempted"
+                )
+                self.assertEqual(
+                    bad["antigravity_plugin"]["reason"], "local_failure"
+                )
+                self.assertEqual(bad_fixture.calls, [])
+                self.assertEqual(
+                    self._local_snapshot(bad_home, bad_data), before_bad
+                )
+                preview = self._lifecycle(
+                    "uninstall",
+                    home=bad_home,
+                    agy=bad_fixture,
+                    dry_run=True,
+                    admin=self._forbid_admin,
+                )
+                self.assertFalse(preview["ok"])
+                self.assertEqual(
+                    preview["antigravity_plugin"]["status"], "not_attempted"
+                )
+                self.assertEqual(bad_fixture.calls, [])
+                self.assertEqual(
+                    self._local_snapshot(bad_home, bad_data), before_bad
+                )
+
+        dry_home, dry_data, _plugin, dry_fixture = (
+            self._prepare_local_home("home-uninstall-api-dry-run")
+        )
+        before_dry = self._local_snapshot(dry_home, dry_data)
+        preview = self._lifecycle(
+            "uninstall",
+            home=dry_home,
+            agy=dry_fixture,
+            dry_run=True,
+            admin=self._forbid_admin,
+        )
+        self._assert_uninstall_fields(preview)
+        self.assertTrue(preview["ok"])
+        self.assertTrue(preview["local_ok"])
+        self.assertFalse(preview["local_changed"])
+        agy = preview["antigravity_plugin"]
+        self.assertEqual(agy["status"], "dry_run")
+        self.assertEqual(agy["action"], "inspect_then_uninstall_if_present")
+        self.assertIsNone(agy["before"])
+        self.assertIsNone(agy["recheck"])
+        self.assertIsNone(agy["after"])
+        self.assertFalse(agy["external_mutation_attempted"])
+        self.assertEqual(self._local_snapshot(dry_home, dry_data), before_dry)
+        self.assertEqual(dry_fixture.calls, [])
+
+    def test_uninstall_local_failures_never_trigger_external_uninstall(self):
+        for case in ("link", "current", "state", "restoration"):
+            with self.subTest(case=case):
+                home, data_root, plugin_dir, fixture = (
+                    self._prepare_local_home(f"home-uninstall-local-{case}")
+                )
+                state_path = data_root / "state.json"
+                current_path = data_root / "current"
+                paths = self._managed_paths(home)
+                state_before = state_path.read_bytes()
+                current_target = os.readlink(current_path)
+                plugin_before = snapshot_tree(plugin_dir)
+                real_unlink = Path.unlink
+                target = {
+                    "link": paths["delegate_cli"],
+                    "current": current_path,
+                    "state": state_path,
+                    "restoration": state_path,
+                }[case]
+
+                def failing_unlink(path, *args, **kwargs):
+                    if path == target:
+                        raise PermissionError(
+                            f"simulated {case} removal failure"
+                        )
+                    return real_unlink(path, *args, **kwargs)
+
+                with ExitStack() as stack:
+                    stack.enter_context(
+                        patch.object(Path, "unlink", failing_unlink)
+                    )
+                    if case == "restoration":
+                        real_publish = self.mod._publish_symlink
+
+                        def failing_restore(path, restore_target):
+                            if path == current_path:
+                                raise OSError(
+                                    "simulated current restoration failure"
+                                )
+                            return real_publish(path, restore_target)
+
+                        stack.enter_context(
+                            patch.object(
+                                self.mod,
+                                "_publish_symlink",
+                                failing_restore,
+                            )
+                        )
+                    result = self._lifecycle(
+                        "uninstall", home=home, agy=fixture
+                    )
+                self._assert_uninstall_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["local_ok"])
+                self.assertFalse(result["antigravity_mutation_attempted"])
+                self.assertFalse(result["antigravity_skipped"])
+                self.assertEqual(self._verbs(fixture), ["list"])
+                self.assertNotIn("uninstall", self._verbs(fixture))
+                self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+                agy = result["antigravity_plugin"]
+                self.assertFalse(agy["ok"])
+                self.assertEqual(agy["status"], "not_attempted")
+                self.assertEqual(agy["action"], "none")
+                self.assertEqual(agy["reason"], "local_failure")
+                self.assertEqual(agy["before"]["identity"], "verified")
+                self.assertIsNone(agy["recheck"])
+                self.assertIsNone(agy["after"])
+                self.assertIsNone(agy["administrative"]["uninstallation"])
+                self.assertIsNone(
+                    agy["administrative"]["subsequent_listing"]
+                )
+                if case == "link":
+                    self.assertEqual(
+                        result["delegate_cli"]["status"], "removal_error"
+                    )
+                    self.assertTrue(paths["delegate_cli"].is_symlink())
+                    self.assertEqual(state_path.read_bytes(), state_before)
+                    self.assertEqual(
+                        os.readlink(current_path), current_target
+                    )
+                elif case == "current":
+                    self.assertEqual(
+                        result["current"]["status"], "removal_error"
+                    )
+                    self.assertTrue(current_path.is_symlink())
+                    self.assertEqual(state_path.read_bytes(), state_before)
+                elif case == "state":
+                    self.assertEqual(
+                        result["state"]["status"], "removal_error"
+                    )
+                    self.assertEqual(result["current"]["status"], "restored")
+                    self.assertEqual(
+                        os.readlink(current_path), current_target
+                    )
+                    self.assertEqual(state_path.read_bytes(), state_before)
+                else:
+                    self.assertEqual(
+                        result["state"]["status"], "removal_error"
+                    )
+                    self.assertEqual(
+                        result["current"]["status"], "restoration_error"
+                    )
+                    self.assertFalse(os.path.lexists(current_path))
+                    self.assertEqual(state_path.read_bytes(), state_before)
+
+    def test_uninstall_reports_confirmed_changes_with_links_already_absent(self):
+        for case in (
+            "restoration_error",
+            "state_removed_then_error",
+            "current_removed_then_error",
+            "link_removed_then_error",
+        ):
+            with self.subTest(case=case):
+                home, data_root, plugin_dir, fixture = (
+                    self._prepare_local_home(
+                        f"home-uninstall-confirmed-{case}"
+                    )
+                )
+                links = self._managed_paths(home)
+                for name, path in links.items():
+                    if (
+                        case != "link_removed_then_error"
+                        or name != "delegate_cli"
+                    ):
+                        path.unlink()
+                current_path = data_root / "current"
+                state_path = data_root / "state.json"
+                current_target = os.readlink(current_path)
+                state_before = state_path.read_bytes()
+                plugin_before = snapshot_tree(plugin_dir)
+                real_unlink = Path.unlink
+
+                def post_unlink_fault(path, *args, **kwargs):
+                    if (
+                        case.startswith("link_")
+                        and path == links["delegate_cli"]
+                        or case.startswith("current_")
+                        and path == current_path
+                        or case.startswith("state_")
+                        and path == state_path
+                    ):
+                        real_unlink(path, *args, **kwargs)
+                        raise OSError(f"simulated post-unlink {case} failure")
+                    if case == "restoration_error" and path == state_path:
+                        raise PermissionError(
+                            "simulated state removal failure"
+                        )
+                    return real_unlink(path, *args, **kwargs)
+
+                with ExitStack() as stack:
+                    stack.enter_context(
+                        patch.object(Path, "unlink", post_unlink_fault)
+                    )
+                    if case == "restoration_error":
+                        real_publish = self.mod._publish_symlink
+
+                        def failing_restore(path, target):
+                            if path == current_path:
+                                raise OSError(
+                                    "simulated current restoration failure"
+                                )
+                            return real_publish(path, target)
+
+                        stack.enter_context(
+                            patch.object(
+                                self.mod, "_publish_symlink", failing_restore
+                            )
+                        )
+                    result = self._lifecycle(
+                        "uninstall", home=home, agy=fixture
+                    )
+
+                self._assert_uninstall_fields(result)
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["local_ok"])
+                self.assertIs(result["local_changed"], True)
+                self.assertFalse(result["antigravity_mutation_attempted"])
+                self.assertEqual(self._verbs(fixture), ["list"])
+                self.assertEqual(
+                    result["antigravity_plugin"]["reason"], "local_failure"
+                )
+                self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+                if case == "restoration_error":
+                    self.assertEqual(
+                        result["state"]["status"], "removal_error"
+                    )
+                    self.assertEqual(
+                        result["current"]["status"], "restoration_error"
+                    )
+                    self.assertFalse(os.path.lexists(current_path))
+                    self.assertEqual(state_path.read_bytes(), state_before)
+                elif case == "state_removed_then_error":
+                    self.assertEqual(
+                        result["state"]["status"], "removal_error"
+                    )
+                    self.assertFalse(os.path.lexists(state_path))
+                    self.assertEqual(result["current"]["status"], "restored")
+                    self.assertEqual(os.readlink(current_path), current_target)
+                elif case == "current_removed_then_error":
+                    self.assertEqual(
+                        result["current"]["status"], "removal_error"
+                    )
+                    self.assertFalse(os.path.lexists(current_path))
+                    self.assertEqual(state_path.read_bytes(), state_before)
+                else:
+                    self.assertEqual(
+                        result["delegate_cli"]["status"], "removal_error"
+                    )
+                    self.assertFalse(os.path.lexists(links["delegate_cli"]))
+                    self.assertEqual(os.readlink(current_path), current_target)
+                    self.assertEqual(state_path.read_bytes(), state_before)
+
+    def test_uninstall_complete_restoration_reports_false_local_changed(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-uninstall-restored"
+        )
+        links = self._managed_paths(home)
+        for path in links.values():
+            path.unlink()
+        current_path = data_root / "current"
+        state_path = data_root / "state.json"
+        current_before = self.mod._inspect_path(current_path)
+        current_target = os.readlink(current_path)
+        state_before = state_path.read_bytes()
+        plugin_before = snapshot_tree(plugin_dir)
+        real_unlink = Path.unlink
+
+        def failing_state_unlink(path, *args, **kwargs):
+            if path == state_path:
+                raise PermissionError("simulated state removal failure")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", failing_state_unlink):
+            result = self._lifecycle("uninstall", home=home, agy=fixture)
+
+        self._assert_uninstall_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], False)
+        self.assertEqual(result["state"]["status"], "removal_error")
+        self.assertEqual(result["current"]["status"], "restored")
+        self.assertEqual(os.readlink(current_path), current_target)
+        self.assertEqual(self.mod._inspect_path(current_path), current_before)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        for path in links.values():
+            self.assertFalse(os.path.lexists(path))
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        self.assertEqual(self._verbs(fixture), ["list"])
+        self.assertEqual(
+            result["antigravity_plugin"]["reason"], "local_failure"
+        )
+        self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+
+    def test_uninstall_indeterminate_local_observation_reports_null(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-uninstall-indeterminate"
+        )
+        links = self._managed_paths(home)
+        for path in links.values():
+            path.unlink()
+        current_path = data_root / "current"
+        state_path = data_root / "state.json"
+        current_before = self.mod._inspect_path(current_path)
+        current_target = os.readlink(current_path)
+        state_before = state_path.read_bytes()
+        plugin_before = snapshot_tree(plugin_dir)
+        real_unlink = Path.unlink
+        real_inspect_state = self.mod._inspect_state
+        failed = {"value": False}
+
+        def failing_state_unlink(path, *args, **kwargs):
+            if path == state_path:
+                failed["value"] = True
+                raise PermissionError("simulated state removal failure")
+            return real_unlink(path, *args, **kwargs)
+
+        def indeterminate_state_inspection(root):
+            if failed["value"] and Path(root) == data_root:
+                return {
+                    "kind": "inspection_error",
+                    "path": state_path,
+                    "state": None,
+                    "raw": None,
+                    "error": "simulated state observation failure",
+                }
+            return real_inspect_state(root)
+
+        with patch.object(
+            Path, "unlink", failing_state_unlink
+        ), patch.object(
+            self.mod, "_inspect_state", indeterminate_state_inspection
+        ):
+            result = self._lifecycle("uninstall", home=home, agy=fixture)
+
+        self._assert_uninstall_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIsNone(result["local_changed"])
+        self.assertIn('"local_changed": null', json.dumps(result))
+        self.assertEqual(result["state"]["status"], "removal_error")
+        self.assertEqual(result["current"]["status"], "restored")
+        self.assertEqual(os.readlink(current_path), current_target)
+        self.assertEqual(self.mod._inspect_path(current_path), current_before)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        for path in links.values():
+            self.assertFalse(os.path.lexists(path))
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        self.assertEqual(self._verbs(fixture), ["list"])
+        self.assertEqual(
+            result["antigravity_plugin"]["reason"], "local_failure"
+        )
+        self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
+
+    def test_uninstall_confirmed_change_dominates_indeterminate_observation(self):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(
+            "home-uninstall-confirmed-over-indeterminate"
+        )
+        links = self._managed_paths(home)
+        for name, path in links.items():
+            if name != "delegate_cli":
+                path.unlink()
+        current_path = data_root / "current"
+        state_path = data_root / "state.json"
+        current_target = os.readlink(current_path)
+        state_before = state_path.read_bytes()
+        plugin_before = snapshot_tree(plugin_dir)
+        real_unlink = Path.unlink
+        real_inspect_state = self.mod._inspect_state
+        failed = {"value": False}
+
+        def failing_state_unlink(path, *args, **kwargs):
+            if path == state_path:
+                failed["value"] = True
+                raise PermissionError("simulated state removal failure")
+            return real_unlink(path, *args, **kwargs)
+
+        def indeterminate_state_inspection(root):
+            if failed["value"] and Path(root) == data_root:
+                return {
+                    "kind": "inspection_error",
+                    "path": state_path,
+                    "state": None,
+                    "raw": None,
+                    "error": "simulated state observation failure",
+                }
+            return real_inspect_state(root)
+
+        with patch.object(
+            Path, "unlink", failing_state_unlink
+        ), patch.object(
+            self.mod, "_inspect_state", indeterminate_state_inspection
+        ):
+            result = self._lifecycle("uninstall", home=home, agy=fixture)
+
+        self._assert_uninstall_fields(result)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertEqual(result["state"]["status"], "removal_error")
+        self.assertFalse(os.path.lexists(links["delegate_cli"]))
+        self.assertEqual(result["current"]["status"], "restored")
+        self.assertEqual(os.readlink(current_path), current_target)
+        self.assertEqual(state_path.read_bytes(), state_before)
+        self.assertFalse(result["antigravity_mutation_attempted"])
+        self.assertEqual(self._verbs(fixture), ["list"])
+        self.assertEqual(
+            result["antigravity_plugin"]["reason"], "local_failure"
+        )
+        self.assertEqual(snapshot_tree(plugin_dir), plugin_before)
 
 
 if __name__ == "__main__":

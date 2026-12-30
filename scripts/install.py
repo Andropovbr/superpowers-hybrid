@@ -767,14 +767,6 @@ def _targets(home: Path, bin_dir: Path | None, config_home: Path) -> tuple[Path,
     )
 
 
-def _require_skip_agy(skip_agy_plugin: bool) -> None:
-    if not skip_agy_plugin:
-        raise ReleaseError(
-            "Uninstall requires --skip-agy (--skip-agy-plugin) until Antigravity "
-            "uninstall integration is implemented in stage D."
-        )
-
-
 MANAGED_LINKS = (
     ("delegate_cli", "bin/delegate-cli"),
     ("delegate_chain", "bin/delegate-chain"),
@@ -3975,6 +3967,47 @@ def _default_agy_nonabsence_error() -> str | None:
     return None
 
 
+def _agy_administrative_runner(
+    *, agy_bin: str | None, home: Path | None, home_dir: Path
+):
+    """Resolve one administrative executable and command runner for a lifecycle call."""
+    if agy_bin is not None:
+        resolved_agy = agy_bin
+        agy_resolution_error = None
+    else:
+        resolved_agy = shutil.which("agy")
+        agy_resolution_error = (
+            None
+            if resolved_agy is not None
+            else _default_agy_nonabsence_error()
+        )
+    agy_home = home_dir if home is not None else None
+
+    def run_agy(args: list[str]) -> dict:
+        if agy_bin is not None and not agy_bin:
+            return {
+                "status": "error",
+                "command": [agy_bin, *args],
+                "error": EMPTY_AGY_BIN_ERROR,
+                "stderr": EMPTY_AGY_BIN_ERROR,
+            }
+        if resolved_agy is None:
+            if agy_resolution_error is not None:
+                return {
+                    "status": "error",
+                    "command": ["agy", *args],
+                    "error": agy_resolution_error,
+                    "stderr": agy_resolution_error,
+                }
+            return {
+                "status": "skipped_missing_agy",
+                "command": ["agy", *args],
+            }
+        return _run_agy(resolved_agy, args, dry_run=False, home=agy_home)
+
+    return run_agy
+
+
 def _run_agy(agy_bin: str | None, args: list[str], *, dry_run: bool, home: Path | None) -> dict:
     if agy_bin is not None and not agy_bin:
         return {
@@ -4178,7 +4211,7 @@ def _antigravity_content_status(
     return "matching", []
 
 
-def _antigravity_semantic_result(
+def _antigravity_observe_plugin(
     agy_list: dict,
     *,
     home: Path | None,
@@ -4186,14 +4219,17 @@ def _antigravity_semantic_result(
     release_info: dict,
     transaction_info: dict,
     manifest: dict | None,
+    allow_unknown_content: bool,
+    include_identity: bool,
 ) -> dict:
-    """Classify administrative identity, content equivalence and enabled state."""
-    def semantic(
+    """Validate plugin identity and classify content and enabled state."""
+    def observation(
         status: str,
         identity: str,
         content: str,
         enabled: bool | None,
         diagnostics: list[str] | None = None,
+        entry: dict | None = None,
     ) -> dict:
         result = {
             "status": status,
@@ -4201,18 +4237,23 @@ def _antigravity_semantic_result(
             "content": content,
             "enabled": enabled,
         }
+        if include_identity and entry is not None:
+            for key in ("source", "path", "version"):
+                value = entry.get(key)
+                if value is not None:
+                    result[key] = value
         if diagnostics:
             result["diagnostics"] = diagnostics
         return result
 
     raw_status = agy_list.get("status")
     if raw_status == "skipped_missing_agy":
-        return semantic(
+        return observation(
             "unavailable", "unknown", "unknown", None,
             ["Antigravity executable is not available"],
         )
     if raw_status != "ok":
-        return semantic(
+        return observation(
             "error", "unknown", "unknown", None,
             ["Antigravity plugin listing failed"],
         )
@@ -4220,35 +4261,35 @@ def _antigravity_semantic_result(
         agy_list.get("stdout", "")
     )
     if parse_error is not None:
-        return semantic(
+        return observation(
             "unverified", "unverified", "unknown", None, [parse_error]
         )
     trusted_home, home_error = _antigravity_trusted_home(home, env)
     if trusted_home is None:
-        return semantic(
+        return observation(
             "unverified", "unverified", "unknown", None, [home_error]
         )
     trusted_root = trusted_home.joinpath(*ANTIGRAVITY_PLUGIN_PATH_PARTS)
     for entry in entries:
         if not isinstance(entry.get("name"), str):
-            return semantic(
+            return observation(
                 "unverified", "unverified", "unknown", None,
                 ["Plugin listing entry name is not a string"],
             )
     matches = [entry for entry in entries if entry["name"] == PLUGIN_NAME]
     if len(matches) > 1:
-        return semantic(
+        return observation(
             "unverified", "unverified", "unknown", None,
             ["Plugin listing contains duplicate matching entries"],
         )
     if not matches:
         path_info = _inspect_trusted_plugin_path(trusted_home)
         if path_info["state"] == "absent":
-            return semantic("not_installed", "unknown", "unknown", None)
+            return observation("not_installed", "unknown", "unknown", None)
         diagnostics = path_info["diagnostics"] or [
             f"residual installed plugin path exists: {path_info['path']}"
         ]
-        return semantic(
+        return observation(
             "unverified", "unverified", "unknown", None, diagnostics
         )
     entry = matches[0]
@@ -4268,7 +4309,7 @@ def _antigravity_semantic_result(
     if not (isinstance(version, str) and version.strip()):
         problems.append("plugin version is not a valid string")
     if problems:
-        return semantic(
+        return observation(
             "unverified",
             "unverified",
             "unknown",
@@ -4285,25 +4326,63 @@ def _antigravity_semantic_result(
             diagnostics = path_info["diagnostics"] or [
                 f"cannot establish installed plugin path: {path_info['path']}"
             ]
-        return semantic(
+        return observation(
             "unverified", "unverified", "unknown", enabled, diagnostics
         )
-    content, content_diagnostics = _antigravity_content_status(
-        release_info=release_info,
-        transaction_info=transaction_info,
-        manifest=manifest,
-        path_info=path_info,
-    )
+    content_diagnostics: list[str] = []
+    if (
+        allow_unknown_content
+        and not (release_info.get("valid") and manifest is not None)
+    ):
+        content = "unknown"
+    else:
+        content, content_diagnostics = _antigravity_content_status(
+            release_info=release_info,
+            transaction_info=transaction_info,
+            manifest=manifest,
+            path_info=path_info,
+        )
     if not enabled:
         status = "disabled"
     elif content == "matching":
         status = "synchronized"
     elif content == "different":
         status = "out_of_sync"
+    elif content == "unverified":
+        status = "unverified"
+    elif allow_unknown_content and content == "unknown":
+        status = "verified"
     else:
         status = "unverified"
-    return semantic(
-        status, "verified", content, enabled, content_diagnostics
+    return observation(
+        status,
+        "verified",
+        content,
+        enabled,
+        content_diagnostics,
+        entry=entry,
+    )
+
+
+def _antigravity_semantic_result(
+    agy_list: dict,
+    *,
+    home: Path | None,
+    env: Mapping[str, str] | None,
+    release_info: dict,
+    transaction_info: dict,
+    manifest: dict | None,
+) -> dict:
+    """Classify administrative identity, content equivalence and enabled state."""
+    return _antigravity_observe_plugin(
+        agy_list,
+        home=home,
+        env=env,
+        release_info=release_info,
+        transaction_info=transaction_info,
+        manifest=manifest,
+        allow_unknown_content=False,
+        include_identity=False,
     )
 
 
@@ -4433,36 +4512,9 @@ def sync_agy(
             administrative=administrative,
         )
 
-    if agy_bin is not None:
-        resolved_agy = agy_bin
-        agy_resolution_error = None
-    else:
-        resolved_agy = shutil.which("agy")
-        agy_resolution_error = (
-            None
-            if resolved_agy is not None
-            else _default_agy_nonabsence_error()
-        )
-    agy_home = home_dir if home is not None else None
-
-    def run_agy(args: list[str]) -> dict:
-        if agy_bin is not None and not agy_bin:
-            return {
-                "status": "error",
-                "command": [agy_bin, *args],
-                "error": EMPTY_AGY_BIN_ERROR,
-                "stderr": EMPTY_AGY_BIN_ERROR,
-            }
-        if resolved_agy is None:
-            if agy_resolution_error is not None:
-                return {
-                    "status": "error",
-                    "command": ["agy", *args],
-                    "error": agy_resolution_error,
-                    "stderr": agy_resolution_error,
-                }
-            return {"status": "skipped_missing_agy", "command": ["agy", *args]}
-        return _run_agy(resolved_agy, args, dry_run=False, home=agy_home)
+    run_agy = _agy_administrative_runner(
+        agy_bin=agy_bin, home=home, home_dir=home_dir
+    )
 
     def classify(agy_result: dict) -> dict:
         return _antigravity_semantic_result(
@@ -4632,6 +4684,453 @@ def sync_agy(
         after=after,
         release=release,
         administrative=administrative,
+    )
+
+
+def _antigravity_uninstall_observation(
+    agy_list: dict,
+    *,
+    home: Path | None,
+    env: Mapping[str, str] | None,
+    release_info: dict | None = None,
+    transaction_info: dict | None = None,
+    manifest: dict | None = None,
+) -> dict:
+    """Validate Antigravity plugin identity for uninstall without using local state."""
+    return _antigravity_observe_plugin(
+        agy_list,
+        home=home,
+        env=env,
+        release_info=release_info or {},
+        transaction_info=transaction_info or {"status": "absent"},
+        manifest=manifest,
+        allow_unknown_content=True,
+        include_identity=True,
+    )
+
+
+def _antigravity_identity_signature(observation: dict | None) -> tuple | None:
+    if not isinstance(observation, dict):
+        return None
+    if observation.get("identity") != "verified":
+        return None
+    return (
+        observation.get("source"),
+        observation.get("path"),
+        observation.get("version"),
+    )
+
+
+def _uninstall_agy_result(
+    *,
+    ok: bool,
+    status: str,
+    action: str,
+    reason: str | None = None,
+    active_commit: str | None = None,
+    release: dict | None = None,
+    external_mutation_attempted: bool = False,
+    before: dict | None = None,
+    recheck: dict | None = None,
+    after: dict | None = None,
+    administrative: dict | None = None,
+    error: str | None = None,
+) -> dict:
+    """Build the structured Antigravity result for uninstall."""
+    result = {
+        "ok": ok,
+        "status": status,
+        "action": action,
+        "reason": reason,
+        "active_commit": active_commit,
+        "local_changed": False,
+        "external_mutation_attempted": external_mutation_attempted,
+        "before": before,
+        "recheck": recheck,
+        "after": after,
+        "release": release,
+        "administrative": (
+            {
+                "initial_listing": None,
+                "recheck_listing": None,
+                "uninstallation": None,
+                "subsequent_listing": None,
+            }
+            if administrative is None
+            else administrative
+        ),
+    }
+    if error is not None:
+        result["error"] = error
+    return result
+
+
+def _uninstall_agy_blocked_by_local_result(
+    *,
+    skip_agy_plugin: bool,
+    active_commit: str | None = None,
+    release: dict | None = None,
+    before: dict | None = None,
+    administrative: dict | None = None,
+) -> dict:
+    if skip_agy_plugin:
+        return _uninstall_agy_result(
+            ok=True,
+            status="skipped_by_flag",
+            action="none",
+            reason="skipped_by_flag",
+            active_commit=active_commit,
+            release=release,
+        )
+    return _uninstall_agy_result(
+        ok=False,
+        status="not_attempted",
+        action="none",
+        reason="local_failure",
+        active_commit=active_commit,
+        release=release,
+        before=before,
+        administrative=administrative,
+    )
+
+
+def _finalize_uninstall_result(
+    local_result: dict,
+    *,
+    local_changed: bool | None,
+    agy_result: dict,
+    agy_bin: str | None,
+    active_commit: str | None = None,
+) -> dict:
+    """Combine local uninstall completion with independent Antigravity removal."""
+    local_ok = local_result.get("ok") is True
+    optional_absence = _optional_uninstall_antigravity_absence(
+        agy_result, agy_bin=agy_bin
+    )
+    result = dict(local_result)
+    result["ok"] = bool(
+        local_ok and (bool(agy_result.get("ok")) or optional_absence)
+    )
+    result["local_ok"] = local_ok
+    result["local_changed"] = local_changed
+    result["active_commit"] = active_commit
+    result["antigravity_plugin"] = agy_result
+    result["antigravity_mutation_attempted"] = bool(
+        agy_result.get("external_mutation_attempted")
+    )
+    result["antigravity_skipped"] = agy_result.get("status") == "skipped_by_flag"
+    result["antigravity_optional_absence"] = optional_absence
+    return result
+
+
+def _uninstall_path_observation(path: Path) -> object | None:
+    inspected = _inspect_path(path)
+    kind = inspected["kind"]
+    if kind == "inspection_error":
+        return None
+    if kind == "symlink":
+        return (kind, inspected["raw_target"])
+    return (kind,)
+
+
+def _uninstall_state_observation(state_info: dict) -> object | None:
+    kind = state_info["kind"]
+    if kind == "inspection_error":
+        return None
+    if kind == "absent":
+        return (kind,)
+    return (kind, state_info.get("raw"), state_info.get("error"))
+
+
+def _uninstall_local_changed(
+    before: dict[str, object | None],
+    after: dict[str, object | None],
+    *,
+    dry_run: bool,
+) -> bool | None:
+    if dry_run:
+        return False
+    changes: list[bool | None] = []
+    for key, before_observation in before.items():
+        after_observation = after.get(key)
+        if before_observation is None or after_observation is None:
+            changes.append(None)
+        else:
+            changes.append(before_observation != after_observation)
+    return _combined_local_changes(*changes)
+
+
+def _uninstall_release_context(
+    data_root: Path,
+) -> tuple[dict, dict | None, str | None, dict | None]:
+    """Capture validated active-release context before local uninstall mutation."""
+    try:
+        _current_info, release_info, manifest = _status_stable_release(data_root)
+    except Exception as exc:
+        release_info = {
+            "status": "inspection_error",
+            "valid": False,
+            "commit": None,
+            "release_dir": None,
+            "manifest_path": None,
+            "error": str(exc),
+        }
+        manifest = None
+    commit = release_info.get("commit")
+    active_commit = (
+        commit
+        if isinstance(commit, str) and LOWER_COMMIT_RE.fullmatch(commit)
+        else None
+    )
+    release = dict(release_info) if active_commit is not None else None
+    return release_info, manifest, active_commit, release
+
+
+def _optional_uninstall_antigravity_absence(
+    agy_result: dict, *, agy_bin: str | None
+) -> bool:
+    """Recognize only default-lookup absence as optional for uninstall."""
+    if agy_bin is not None:
+        return False
+    administrative = agy_result.get("administrative")
+    if not isinstance(administrative, dict):
+        return False
+    initial = administrative.get("initial_listing")
+    before = agy_result.get("before")
+    return bool(
+        agy_result.get("ok") is False
+        and agy_result.get("status") == "unavailable"
+        and agy_result.get("reason") == "antigravity_unavailable"
+        and agy_result.get("action") == "none"
+        and agy_result.get("external_mutation_attempted") is False
+        and isinstance(before, dict)
+        and before.get("status") == "unavailable"
+        and isinstance(initial, dict)
+        and initial.get("status") == "skipped_missing_agy"
+        and administrative.get("recheck_listing") is None
+        and administrative.get("uninstallation") is None
+        and administrative.get("subsequent_listing") is None
+    )
+
+
+def _complete_uninstall_antigravity(
+    *,
+    admin: dict,
+    run_agy,
+    observe,
+    list_args: list[str],
+    before: dict,
+    active_commit: str | None,
+    release: dict | None,
+) -> dict:
+    """Recheck verified identity after local success, then uninstall once."""
+    def outcome(
+        *,
+        ok: bool,
+        status: str,
+        action: str,
+        reason: str | None = None,
+        external_mutation_attempted: bool = False,
+        recheck: dict | None = None,
+        after: dict | None = None,
+        error: str | None = None,
+    ) -> dict:
+        return _uninstall_agy_result(
+            ok=ok,
+            status=status,
+            action=action,
+            reason=reason,
+            active_commit=active_commit,
+            release=release,
+            external_mutation_attempted=external_mutation_attempted,
+            before=before,
+            recheck=recheck,
+            after=after,
+            administrative=admin,
+            error=error,
+        )
+
+    initial_raw = admin["initial_listing"]
+    initial_status = before.get("status")
+    if initial_status == "unverified":
+        return outcome(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason="plugin_unverified",
+            error="; ".join(before.get("diagnostics", [])) or None,
+        )
+    if initial_status == "unavailable":
+        return outcome(
+            ok=False,
+            status="unavailable",
+            action="none",
+            reason="antigravity_unavailable",
+            error="; ".join(before.get("diagnostics", [])) or None,
+        )
+    if initial_status == "error":
+        reason = (
+            "antigravity_listing_timeout"
+            if initial_raw.get("timed_out")
+            else "antigravity_listing_failed"
+        )
+        return outcome(
+            ok=False,
+            status="error",
+            action="none",
+            reason=reason,
+            error=(
+                initial_raw.get("error")
+                or "; ".join(before.get("diagnostics", []))
+                or None
+            ),
+        )
+    if initial_status not in (
+        "not_installed",
+        "synchronized",
+        "out_of_sync",
+        "disabled",
+        "verified",
+    ):
+        return outcome(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason="plugin_unverified",
+            error=f"Unexpected Antigravity semantic status: {initial_status}",
+        )
+
+    admin["recheck_listing"] = run_agy(list_args)
+    recheck = observe(admin["recheck_listing"])
+    recheck_status = recheck.get("status")
+    if recheck_status == "unverified":
+        return outcome(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason="plugin_unverified",
+            recheck=recheck,
+            error="; ".join(recheck.get("diagnostics", [])) or None,
+        )
+    if recheck_status == "error":
+        reason = (
+            "recheck_listing_timeout"
+            if admin["recheck_listing"].get("timed_out")
+            else "recheck_listing_failed"
+        )
+        return outcome(
+            ok=False,
+            status="error",
+            action="none",
+            reason=reason,
+            recheck=recheck,
+            error=(
+                admin["recheck_listing"].get("error")
+                or "; ".join(recheck.get("diagnostics", []))
+                or None
+            ),
+        )
+    if recheck_status == "not_installed":
+        if initial_status == "not_installed":
+            return outcome(
+                ok=True,
+                status="not_installed",
+                action="none",
+                reason="already_absent",
+                recheck=recheck,
+            )
+        return outcome(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason="plugin_identity_changed",
+            recheck=recheck,
+            error="Antigravity plugin disappeared after local uninstall",
+        )
+    if recheck_status not in (
+        "synchronized",
+        "out_of_sync",
+        "disabled",
+        "verified",
+    ):
+        return outcome(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason="plugin_unverified",
+            recheck=recheck,
+            error=f"Unexpected Antigravity recheck status: {recheck_status}",
+        )
+    before_signature = _antigravity_identity_signature(before)
+    recheck_signature = _antigravity_identity_signature(recheck)
+    if (
+        initial_status == "not_installed"
+        or before_signature is None
+        or recheck_signature is None
+        or before_signature != recheck_signature
+    ):
+        return outcome(
+            ok=False,
+            status="blocked",
+            action="none",
+            reason="plugin_identity_changed",
+            recheck=recheck,
+            error="Verified Antigravity plugin identity changed before uninstall",
+        )
+
+    admin["uninstallation"] = run_agy(
+        ["plugin", "uninstall", PLUGIN_NAME]
+    )
+    uninstallation = admin["uninstallation"]
+    admin["subsequent_listing"] = run_agy(list_args)
+    after = observe(admin["subsequent_listing"])
+    if uninstallation.get("status") != "ok":
+        if uninstallation.get("timed_out"):
+            reason = "uninstallation_timeout"
+        elif uninstallation.get("status") == "skipped_missing_agy":
+            reason = "uninstallation_unavailable"
+        else:
+            reason = "uninstallation_failed"
+        return outcome(
+            ok=False,
+            status="error",
+            action="uninstall",
+            reason=reason,
+            external_mutation_attempted=True,
+            recheck=recheck,
+            after=after,
+            error=(
+                uninstallation.get("error")
+                or uninstallation.get("stderr")
+                or None
+            ),
+        )
+    if after.get("status") != "not_installed":
+        after_status = after.get("status")
+        if after_status == "error":
+            reason = "post_uninstall_listing_failed"
+        else:
+            reason = f"post_uninstall_{after_status}"
+        return outcome(
+            ok=False,
+            status="error",
+            action="uninstall",
+            reason=reason,
+            external_mutation_attempted=True,
+            recheck=recheck,
+            after=after,
+            error=(
+                "; ".join(after.get("diagnostics", []))
+                or "Post-uninstall verification did not observe absence"
+            ),
+        )
+    return outcome(
+        ok=True,
+        status="uninstalled",
+        action="uninstall",
+        external_mutation_attempted=True,
+        recheck=recheck,
+        after=after,
     )
 
 
@@ -6800,7 +7299,6 @@ def uninstall_all(
     agy_bin: str | None = None,
     dry_run: bool = False,
 ) -> dict:
-    _require_skip_agy(skip_agy_plugin)
     if repo_root is None:
         repo_root = REPO_ROOT
     home_dir, config_home = _resolve_home(home, env)
@@ -6822,7 +7320,6 @@ def uninstall_all(
                 "path": str(spec["path"]),
                 "status": "not_attempted",
             }
-        result["antigravity_plugin"] = {"status": "skipped_by_flag"}
         result["config"] = {"path": str(config_file), "status": "preserved"}
         result["current"] = {
             "path": str(current_path),
@@ -6837,7 +7334,15 @@ def uninstall_all(
             "status": "not_attempted",
         }
         result["transaction"] = guard["transaction"]
-        return result
+        agy_result = _uninstall_agy_blocked_by_local_result(
+            skip_agy_plugin=skip_agy_plugin
+        )
+        return _finalize_uninstall_result(
+            result,
+            local_changed=False,
+            agy_result=agy_result,
+            agy_bin=agy_bin,
+        )
     state_path = _state_path(data_root)
     state_info = _inspect_state(data_root)
     current_path = _current_path(data_root)
@@ -6860,7 +7365,6 @@ def uninstall_all(
                 "path": str(spec["path"]),
                 "status": "not_attempted",
             }
-        result["antigravity_plugin"] = {"status": "skipped_by_flag"}
         result["config"] = {"path": str(config_file), "status": "preserved"}
         result["current"] = current_entry
         result["releases"] = {
@@ -6868,8 +7372,60 @@ def uninstall_all(
             "status": "retained",
         }
         result["state"] = state_entry
-        return result
+        agy_result = _uninstall_agy_blocked_by_local_result(
+            skip_agy_plugin=skip_agy_plugin
+        )
+        return _finalize_uninstall_result(
+            result,
+            local_changed=False,
+            agy_result=agy_result,
+            agy_bin=agy_bin,
+        )
 
+    release_info, manifest, active_commit, release = (
+        _uninstall_release_context(data_root)
+    )
+    administrative = {
+        "initial_listing": None,
+        "recheck_listing": None,
+        "uninstallation": None,
+        "subsequent_listing": None,
+    }
+    should_observe = not skip_agy_plugin and not dry_run
+    before = None
+    run_agy = None
+    observe = None
+    list_args = ["plugin", "list", "--json"]
+    if should_observe:
+        run_agy = _agy_administrative_runner(
+            agy_bin=agy_bin, home=home, home_dir=home_dir
+        )
+
+        def observe(agy_list: dict) -> dict:
+            return _antigravity_uninstall_observation(
+                agy_list,
+                home=home,
+                env=env,
+                release_info=release_info,
+                transaction_info=guard["transaction"],
+                manifest=manifest,
+            )
+
+        administrative["initial_listing"] = run_agy(list_args)
+        before = observe(administrative["initial_listing"])
+
+    before_observations: dict[str, object | None] = {}
+    if not dry_run:
+        for spec in specs:
+            before_observations[spec["key"]] = _uninstall_path_observation(
+                Path(spec["path"])
+            )
+        before_observations["current"] = _uninstall_path_observation(
+            current_path
+        )
+        before_observations["state"] = _uninstall_state_observation(
+            state_info
+        )
     result = {"ok": True}
     failed = False
     for spec in specs:
@@ -6915,7 +7471,6 @@ def uninstall_all(
                         current_path, original_target
                     )
     result["ok"] = not failed
-    result["antigravity_plugin"] = {"status": "skipped_by_flag"}
     result["config"] = {"path": str(config_file), "status": "preserved"}
     result["current"] = current_entry
     result["releases"] = {
@@ -6923,7 +7478,87 @@ def uninstall_all(
         "status": "retained",
     }
     result["state"] = state_entry
-    return result
+    after_observations: dict[str, object | None] = {}
+    if not dry_run:
+        for spec in specs:
+            after_observations[spec["key"]] = _uninstall_path_observation(
+                Path(spec["path"])
+            )
+        after_observations["current"] = _uninstall_path_observation(
+            current_path
+        )
+        after_observations["state"] = _uninstall_state_observation(
+            _inspect_state(data_root)
+        )
+    local_changed = _uninstall_local_changed(
+        before_observations,
+        after_observations,
+        dry_run=dry_run,
+    )
+
+    if not result["ok"]:
+        agy_result = _uninstall_agy_blocked_by_local_result(
+            skip_agy_plugin=skip_agy_plugin,
+            active_commit=active_commit,
+            release=release,
+            before=before,
+            administrative=administrative if should_observe else None,
+        )
+        return _finalize_uninstall_result(
+            result,
+            local_changed=local_changed,
+            agy_result=agy_result,
+            agy_bin=agy_bin,
+            active_commit=active_commit,
+        )
+    if skip_agy_plugin:
+        agy_result = _uninstall_agy_result(
+            ok=True,
+            status="skipped_by_flag",
+            action="none",
+            reason="skipped_by_flag",
+            active_commit=active_commit,
+            release=release,
+        )
+        return _finalize_uninstall_result(
+            result,
+            local_changed=local_changed,
+            agy_result=agy_result,
+            agy_bin=agy_bin,
+            active_commit=active_commit,
+        )
+    if dry_run:
+        agy_result = _uninstall_agy_result(
+            ok=True,
+            status="dry_run",
+            action="inspect_then_uninstall_if_present",
+            active_commit=active_commit,
+            release=release,
+        )
+        return _finalize_uninstall_result(
+            result,
+            local_changed=local_changed,
+            agy_result=agy_result,
+            agy_bin=agy_bin,
+            active_commit=active_commit,
+        )
+
+    agy_result = _complete_uninstall_antigravity(
+        admin=administrative,
+        run_agy=run_agy,
+        observe=observe,
+        list_args=list_args,
+        before=before,
+        active_commit=active_commit,
+        release=release,
+    )
+    return _finalize_uninstall_result(
+        result,
+        local_changed=local_changed,
+        agy_result=agy_result,
+        agy_bin=agy_bin,
+        active_commit=active_commit,
+    )
 
 
 def check_status(
