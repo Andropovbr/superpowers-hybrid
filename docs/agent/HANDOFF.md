@@ -49,8 +49,15 @@ is the uninstall checkpoint.
 D.5 accepted on 0db3c88. Native Antigravity completed the full isolated
 lifecycle in run 43. See external SH-01/43-real-isolated-qualification/
 results/qualification.md and qualification.sha256.
-E: consolidation pending Gate 1. See run 43 plan-stage-e.md.
-Final SH-01 acceptance, merge and global migration remain pending.
+E accepted after run 44 and controller correction F8. Offline regression
+passed (406 installer, 560 full including one expected skip). The code
+and tests match run 44. Run 45 validates the corrected README commands
+in a disposable checkout and HOME with Antigravity skipped and Git
+blocked outside the checkout. See external SH-01/45-final-acceptance/.
+
+All three issue #2 acceptance criteria verified. The consolidation commit
+containing this entry is the final checkpoint. Merge, issue closure and
+global migration each remain subject to owner authorization.
 
 ## Important blockers and limitations
 

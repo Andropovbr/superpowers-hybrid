@@ -42,20 +42,92 @@ resulting Superpowers commit ranges and artifacts.
 
 ## Global Installation (Linux/WSL)
 
-Run once from this repository (never required per project):
+The installer is Linux/WSL only. It installs from committed Git snapshots,
+never from the working tree: it materializes and validates a release under the
+Hybrid data root (`${XDG_DATA_HOME:-~/.local/share}/superpowers-hybrid`),
+uses a relative `current` symlink, manages six stable links, and records
+`state.json` with `schema_version`, `active_commit` and `previous_commit`.
+Uncommitted or dirty development checkout content is never installed; release
+inventory, file contents and modes are verified, and foreign or ambiguous
+paths are refused rather than overwritten. Managed links keep stable lexical
+indirection through `current` instead of pointing directly at a release.
+
+Install once from this repository. The default pins its committed `HEAD`.
 
 ```bash
 python3 scripts/install.py install
-# Optional: seed ${XDG_CONFIG_HOME:-~/.config}/superpowers-hybrid/config.json without model names
-python3 scripts/install.py install --init-config
 ```
 
-Check status or uninstall cleanly:
+To select a specific release, pass `--commit` with its full commit SHA.
+Use `--init-config` to seed a Hybrid config without model names.
+
+Run `upgrade` from a Git checkout containing the target commit. For rollback
+without the checkout or Git, call the installer through the stable pointer.
+Use the same data-home setting used for installation.
 
 ```bash
-python3 scripts/install.py status
-python3 scripts/install.py uninstall
+stable_installer="${XDG_DATA_HOME:-$HOME/.local/share}/superpowers-hybrid/current/scripts/install.py"
+python3 "$stable_installer" rollback --skip-agy-plugin
 ```
+
+Omit `--skip-agy-plugin` when you intend to synchronize Antigravity. The
+stable installer also supports `status`, `sync-agy`, `recover --dry-run`
+and `uninstall`.
+
+- **Stable pinning and release selection:** `install` and `upgrade` default to
+  the repository's committed `HEAD` snapshot and accept `--commit` with a full
+  canonical commit SHA. Selecting the already active validated release is a
+  no-op. `rollback` uses the recorded `previous_commit` by default (or an
+  explicit `--commit`) and works offline from retained installed releases
+  without the development checkout or Git. Retained releases are not removed
+  automatically.
+- **Upgrade and recovery:** `upgrade` and `rollback` use `transaction.json`
+  recovery boundaries and stop with evidence preserved if publication or
+  verification fails. `recover` remains local only and never launches
+  Antigravity. `--dry-run` previews lifecycle operations without mutating local
+  artifacts or launching Antigravity.
+- **Antigravity synchronization:** After successful local completion, `install`,
+  `upgrade` and `rollback` synchronize the plugin from the validated active
+  release; `sync-agy` performs that check independently and respects pending
+  transaction guards. External synchronization failure is reported separately
+  while preserving the completed local release; there is no automatic rollback
+  or retry. Use `--skip-agy-plugin` (alias `--skip-agy`) on `install`,
+  `upgrade`, `rollback`, `uninstall` or `status` for explicit skipping.
+- **Uninstall:** Removes managed links, the `current` pointer and `state.json`
+  while retaining releases and user configuration. Unless skipped, uninstall
+  checks verified Antigravity identity, uses the supported `plugin uninstall`
+  command, and verifies absence afterward; external failure is reported
+  separately and can be retried manually even when local artifacts are already
+  absent.
+### Practice with a disposable home
+
+From a checkout, set `UPGRADE_COMMIT` to the full SHA of a different commit
+that contains the stable installer. This example starts from the current
+committed `HEAD`, uses a fresh home, and skips Antigravity throughout. It
+changes directory before rollback to show which installer works without a
+checkout. The final command prints the disposable directory, which retains
+both releases after uninstall.
+
+```bash
+(
+  set -eu
+  : "${UPGRADE_COMMIT:?Set UPGRADE_COMMIT to the target commit SHA}"
+  initial_commit=$(git rev-parse HEAD)
+  test "$initial_commit" != "$UPGRADE_COMMIT"
+  demo_home=$(mktemp -d)
+  python3 scripts/install.py install --home "$demo_home" --commit "$initial_commit" --skip-agy-plugin
+  python3 scripts/install.py upgrade --home "$demo_home" --commit "$UPGRADE_COMMIT" --skip-agy-plugin
+  cd "$demo_home"
+  stable_installer="$demo_home/.local/share/superpowers-hybrid/current/scripts/install.py"
+  python3 "$stable_installer" rollback --home "$demo_home" --skip-agy-plugin
+  python3 "$stable_installer" status --home "$demo_home" --skip-agy-plugin
+  python3 "$stable_installer" uninstall --home "$demo_home" --skip-agy-plugin
+  printf 'Disposable home retained at %s\n' "$demo_home"
+)
+```
+
+Migrating an existing global installation requires a separate installer
+invocation and explicit authorization from the machine owner.
 
 ## Activation and Configuration Precedence
 

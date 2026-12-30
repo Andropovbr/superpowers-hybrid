@@ -290,3 +290,11 @@ lifecycle with the same native executable fingerprint. Idempotent
 reinstall returns no_op with before.status synchronized. Verify both the
 payload and unchanged local artifact identity. See run 43 results and
 probe, including validation of both retained release manifests.
+
+SH-01 run 44 consolidated Antigravity result construction and optional
+absence predicates. Preserve distinct sync and uninstall administrative keys.
+Keep independent active-release inspection for diagnostics and fresh identity
+observations for retry. Run 45 verified the README demo from two disposable commits with
+`bash -n`, a fresh home, explicit skip flags and a Git sentinel outside
+the checkout. The stable installer path through current supports rollback
+after changing directory away from the source.

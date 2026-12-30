@@ -2832,6 +2832,9 @@ print("ok")
             result = self._upgrade()
 
         self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertFalse(result["antigravity_mutation_attempted"])
         self.assertEqual(result["original_error"], "simulated current publication failure")
         self.assertIn("simulated current publication failure", result["error"])
         self.assertEqual(result["failure_stage"], "current_publication")
@@ -2892,6 +2895,9 @@ print("ok")
             result = self._upgrade()
 
         self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertFalse(result["antigravity_mutation_attempted"])
         self.assertEqual(result["original_error"], "simulated state publication failure")
         self.assertIn("simulated state publication failure", result["error"])
         self.assertEqual(result["failure_stage"], "state_publication")
@@ -3588,6 +3594,90 @@ print("ok")
             [],
         )
 
+    def test_journal_publication_failure_reports_release_materialization_local_change(self):
+        homes = [
+            self.root / "home-link-fresh-release",
+            self.root / "home-link-reused-release",
+        ]
+        for home in homes:
+            installed = self.mod.install_all(
+                home=home, repo_root=self.repo, skip_agy_plugin=True
+            )
+            self.assertTrue(installed["ok"])
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+
+        for home, release_preexisting in zip(homes, (False, True)):
+            with self.subTest(release_preexisting=release_preexisting):
+                data_root = (
+                    home / ".local" / "share" / "superpowers-hybrid"
+                )
+                if release_preexisting:
+                    self.mod.materialize_release(
+                        repo_root=self.repo,
+                        data_root=data_root,
+                        commit=sha2,
+                    )
+                before_local = snapshot_tree(home)
+                state_before = (data_root / "state.json").read_bytes()
+                current_before = os.readlink(data_root / "current")
+                link_calls = []
+
+                def record_and_fail(src, dst):
+                    link_calls.append(
+                        {
+                            "source_is_file": Path(src).is_file(),
+                            "destination": Path(dst),
+                        }
+                    )
+                    raise OSError(
+                        "simulated journal link publication failure"
+                    )
+
+                with patch("os.link", side_effect=record_and_fail):
+                    result = self.mod.upgrade_all(
+                        home=home,
+                        repo_root=self.repo,
+                        skip_agy_plugin=True,
+                        commit=sha2,
+                    )
+
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["local_ok"])
+                self.assertEqual(
+                    result["failure_stage"], "journal_publication"
+                )
+                self.assertEqual(
+                    result["original_error"],
+                    "simulated journal link publication failure",
+                )
+                self.assertIs(
+                    result["local_changed"], not release_preexisting
+                )
+                self.assertEqual(len(link_calls), 1)
+                self.assertTrue(link_calls[0]["source_is_file"])
+                self.assertEqual(
+                    link_calls[0]["destination"],
+                    data_root / "transaction.json",
+                )
+                self.assertTrue(
+                    str(link_calls[0]["destination"]).endswith(
+                        "/transaction.json"
+                    )
+                )
+                self.assertEqual(
+                    (data_root / "state.json").read_bytes(), state_before
+                )
+                self.assertEqual(
+                    os.readlink(data_root / "current"), current_before
+                )
+                self.assertFalse(
+                    (data_root / "transaction.json").exists()
+                )
+                if release_preexisting:
+                    self.assertEqual(snapshot_tree(home), before_local)
+                else:
+                    self.assertNotEqual(snapshot_tree(home), before_local)
+
     def test_journal_directory_synchronization_failure_preserves_published_journal(self):
         self._install()
         sha2 = self._write_and_commit("README.txt", "v2\n", "second")
@@ -3794,6 +3884,9 @@ print("ok")
             result = self._upgrade()
 
         self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertFalse(result["antigravity_mutation_attempted"])
         self.assertEqual(result["failure_stage"], "transaction_verification")
         self.assertIn("Transaction verification failed", result["error"])
         self.assertIn("observed current pointer", result["error"])
@@ -3838,6 +3931,9 @@ print("ok")
             result = self._upgrade()
 
         self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertFalse(result["antigravity_mutation_attempted"])
         self.assertEqual(result["failure_stage"], "transaction_verification")
         self.assertIn("observed state bytes", result["error"])
         self.assertIn("do not match the intended bytes", result["error"])
@@ -4150,6 +4246,9 @@ print("ok")
             result = self._upgrade()
 
         self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertFalse(result["antigravity_mutation_attempted"])
         self.assertEqual(result["failure_stage"], "journal_removal")
         self.assertEqual(
             result["original_error"], "simulated journal removal failure"
@@ -4195,6 +4294,9 @@ print("ok")
             result = self._upgrade()
 
         self.assertFalse(result["ok"])
+        self.assertFalse(result["local_ok"])
+        self.assertIs(result["local_changed"], True)
+        self.assertFalse(result["antigravity_mutation_attempted"])
         self.assertEqual(
             result["failure_stage"], "journal_removal_directory_sync"
         )
@@ -15624,6 +15726,27 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
             self._copy_release_to(data_root, self.sha1, plugin_dir)
         return home, data_root, plugin_dir, fixture
 
+    def _empty_local_home(self, name):
+        home = self.root / name
+        home.mkdir()
+        fixture = StatefulAgyAdministration(
+            home.resolve()
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "superpowers-hybrid"
+        )
+        return home, fixture
+
+    def _prepare_upgrade_target(self, name, *, materialize=False):
+        home, data_root, plugin_dir, fixture = self._prepare_local_home(name)
+        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
+        if materialize:
+            self.mod.materialize_release(
+                repo_root=self.repo, data_root=data_root, commit=sha2
+            )
+        return home, data_root, plugin_dir, fixture, sha2
+
     def _managed_specs(self, home):
         targets = self.mod._targets(home, None, home / ".config")
         return self.mod._managed_links(
@@ -15822,16 +15945,8 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         return data_root / "transaction.json"
 
     def test_fresh_install_synchronizes_absent_plugin_after_local_completion(self):
-        home = self.root / "home-fresh"
-        home.mkdir()
+        home, fixture = self._empty_local_home("home-fresh")
         data_root = home / ".local" / "share" / "superpowers-hybrid"
-        fixture = StatefulAgyAdministration(
-            home.resolve()
-            / ".gemini"
-            / "config"
-            / "plugins"
-            / "superpowers-hybrid"
-        )
         seen = []
 
         def admin(args, **kwargs):
@@ -15878,21 +15993,13 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(len(seen), 3)
 
     def test_legacy_install_migrates_and_synchronizes(self):
-        home = self.root / "home-legacy"
-        home.mkdir()
+        home, fixture = self._empty_local_home("home-legacy")
         data_root = home / ".local" / "share" / "superpowers-hybrid"
         paths = self._managed_paths(home)
         for key, rel in self.LINK_RELS.items():
             link = paths[key]
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to((self.repo / rel).resolve())
-        fixture = StatefulAgyAdministration(
-            home.resolve()
-            / ".gemini"
-            / "config"
-            / "plugins"
-            / "superpowers-hybrid"
-        )
         result = self._lifecycle(
             "install", home=home, agy=fixture
         )
@@ -17038,15 +17145,7 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         )
 
     def test_explicit_skip_for_all_three_commands_never_invokes_antigravity(self):
-        home = self.root / "home-skip"
-        home.mkdir()
-        fixture = StatefulAgyAdministration(
-            home.resolve()
-            / ".gemini"
-            / "config"
-            / "plugins"
-            / "superpowers-hybrid"
-        )
+        home, fixture = self._empty_local_home("home-skip")
         installed = self._lifecycle(
             "install",
             home=home,
@@ -17148,15 +17247,7 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
                     self.assertTrue(args.skip_agy_plugin)
 
     def test_dry_run_for_all_three_commands_reports_intent_only(self):
-        fresh_home = self.root / "home-dry-install"
-        fresh_home.mkdir()
-        fresh_fixture = StatefulAgyAdministration(
-            fresh_home.resolve()
-            / ".gemini"
-            / "config"
-            / "plugins"
-            / "superpowers-hybrid"
-        )
+        fresh_home, fresh_fixture = self._empty_local_home("home-dry-install")
         before_fresh = snapshot_tree(fresh_home)
         install_preview = self._lifecycle(
             "install",
@@ -17322,15 +17413,7 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
                 self.assertEqual(fixture.calls, [])
 
     def test_cli_exit_codes_and_json_contract(self):
-        home1 = self.root / "home-cli-ok"
-        home1.mkdir()
-        fixture1 = StatefulAgyAdministration(
-            home1.resolve()
-            / ".gemini"
-            / "config"
-            / "plugins"
-            / "superpowers-hybrid"
-        )
+        home1, fixture1 = self._empty_local_home("home-cli-ok")
         code, out, err = self._run_cli(
             [
                 "install",
@@ -17352,15 +17435,7 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
             payload["antigravity_plugin"]["status"], "synchronized"
         )
 
-        home2 = self.root / "home-cli-admin-fail"
-        home2.mkdir()
-        fixture2 = StatefulAgyAdministration(
-            home2.resolve()
-            / ".gemini"
-            / "config"
-            / "plugins"
-            / "superpowers-hybrid"
-        )
+        home2, fixture2 = self._empty_local_home("home-cli-admin-fail")
         fixture2.fail_next_list(exit_code=2, stderr="listing failed")
         code, out, err = self._run_cli(
             [
@@ -17393,15 +17468,7 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
             os.readlink(data2 / "current"), f"releases/{self.sha1}"
         )
 
-        home3 = self.root / "home-cli-skip"
-        home3.mkdir()
-        fixture3 = StatefulAgyAdministration(
-            home3.resolve()
-            / ".gemini"
-            / "config"
-            / "plugins"
-            / "superpowers-hybrid"
-        )
+        home3, fixture3 = self._empty_local_home("home-cli-skip")
         code, out, err = self._run_cli(
             [
                 "install",
@@ -17424,15 +17491,7 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(fixture3.calls, [])
 
-        home4 = self.root / "home-cli-dry"
-        home4.mkdir()
-        fixture4 = StatefulAgyAdministration(
-            home4.resolve()
-            / ".gemini"
-            / "config"
-            / "plugins"
-            / "superpowers-hybrid"
-        )
+        home4, fixture4 = self._empty_local_home("home-cli-dry")
         code, out, err = self._run_cli(
             [
                 "install",
@@ -17505,15 +17564,7 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(fixture6.calls, [])
 
-        home7 = self.root / "home-cli-absent"
-        home7.mkdir()
-        fixture7 = StatefulAgyAdministration(
-            home7.resolve()
-            / ".gemini"
-            / "config"
-            / "plugins"
-            / "superpowers-hybrid"
-        )
+        home7, fixture7 = self._empty_local_home("home-cli-absent")
         code, out, err = self._run_cli(
             ["install", "--home", str(home7)],
             agy=fixture7,
@@ -17531,10 +17582,9 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture7.calls, [])
 
     def test_lifecycle_preserves_complete_structured_sync_evidence(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
             "home-structured"
         )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
         fixture.fail_next_install(
             exit_code=3,
             stdout="install stdout\n",
@@ -17603,12 +17653,8 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         )
 
     def test_switch_failure_before_change_reports_false_local_changed(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
-            "home-localchange-before"
-        )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
-        self.mod.materialize_release(
-            repo_root=self.repo, data_root=data_root, commit=sha2
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
+            "home-localchange-before", materialize=True
         )
         before_local = self._local_snapshot(home, data_root)
         before_state = (data_root / "state.json").read_bytes()
@@ -17649,12 +17695,8 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_switch_failure_after_change_reports_true_local_changed(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
-            "home-localchange-after"
-        )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
-        self.mod.materialize_release(
-            repo_root=self.repo, data_root=data_root, commit=sha2
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
+            "home-localchange-after", materialize=True
         )
         before_state = (data_root / "state.json").read_bytes()
 
@@ -17690,10 +17732,9 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_materialization_failure_reports_residual_persistent_change(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
             "home-localchange-materialize"
         )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
 
         def materialize_then_fail(**kwargs):
             residual = data_root / "releases" / sha2
@@ -17744,12 +17785,8 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_journal_publication_failure_ignores_preexisting_stale_temp(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
-            "home-journal-stale-temp"
-        )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
-        self.mod.materialize_release(
-            repo_root=self.repo, data_root=data_root, commit=sha2
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
+            "home-journal-stale-temp", materialize=True
         )
         stale_temp = data_root / ".transaction.json.tmp-stale"
         stale_temp.write_bytes(b"pre-existing stale residue\n")
@@ -17790,12 +17827,8 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_journal_publication_failure_reports_operation_owned_temp_residue(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
-            "home-journal-owned-temp"
-        )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
-        self.mod.materialize_release(
-            repo_root=self.repo, data_root=data_root, commit=sha2
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
+            "home-journal-owned-temp", materialize=True
         )
         owned_temp = data_root / ".transaction.json.tmp-owned"
         before_state = (data_root / "state.json").read_bytes()
@@ -17831,12 +17864,8 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_materialization_failure_with_reused_validated_release_is_no_change(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
-            "home-materialize-reused-early"
-        )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
-        self.mod.materialize_release(
-            repo_root=self.repo, data_root=data_root, commit=sha2
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
+            "home-materialize-reused-early", materialize=True
         )
         release_dir = data_root / "releases" / sha2
         manifest_path = data_root / "releases" / f"{sha2}.json"
@@ -17877,10 +17906,9 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_materialization_failure_ignores_preexisting_staging_and_manifest_temps(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
             "home-materialize-stale-temps"
         )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
         releases = data_root / "releases"
         stale_staging = releases / f".staging-{sha2}-stale"
         stale_staging.mkdir()
@@ -17919,10 +17947,9 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_materialization_failure_reports_new_staging_residue(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
             "home-materialize-owned-temp"
         )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
         releases = data_root / "releases"
         owned_staging = releases / f".staging-{sha2}-owned"
         state_before = (data_root / "state.json").read_bytes()
@@ -17966,10 +17993,9 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_materialization_failure_with_indeterminate_release_observation_is_null(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
             "home-materialize-indeterminate"
         )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
         release_dir = data_root / "releases" / sha2
         manifest_path = data_root / "releases" / f"{sha2}.json"
         real_lexists = self.mod._lexists_strict
@@ -18010,10 +18036,9 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_materialization_failure_with_release_exists_and_manifest_unreadable_is_true(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
             "home-materialize-release-confirmed"
         )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
         release_dir = data_root / "releases" / sha2
         manifest_path = data_root / "releases" / f"{sha2}.json"
         real_lexists = self.mod._lexists_strict
@@ -18058,10 +18083,9 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_materialization_failure_with_manifest_exists_and_release_unreadable_is_true(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
             "home-materialize-manifest-confirmed"
         )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
         release_dir = data_root / "releases" / sha2
         manifest_path = data_root / "releases" / f"{sha2}.json"
         real_lexists = self.mod._lexists_strict
@@ -18103,12 +18127,8 @@ class LifecycleAgyIntegrationTests(unittest.TestCase):
         self.assertEqual(fixture.calls, [])
 
     def test_indeterminate_switch_failure_serializes_null_local_changed(self):
-        home, data_root, _plugin, fixture = self._prepare_local_home(
-            "home-localchange-null"
-        )
-        sha2 = self._write_and_commit("README.txt", "v2\n", "second")
-        self.mod.materialize_release(
-            repo_root=self.repo, data_root=data_root, commit=sha2
+        home, data_root, _plugin, fixture, sha2 = self._prepare_upgrade_target(
+            "home-localchange-null", materialize=True
         )
         before_state = (data_root / "state.json").read_bytes()
         before_current = os.readlink(data_root / "current")

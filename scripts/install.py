@@ -4386,7 +4386,24 @@ def _antigravity_semantic_result(
     )
 
 
-def _sync_agy_result(
+_SYNC_ADMINISTRATIVE_KEYS = (
+    "initial_listing",
+    "installation",
+    "subsequent_listing",
+)
+_UNINSTALL_ADMINISTRATIVE_KEYS = (
+    "initial_listing",
+    "recheck_listing",
+    "uninstallation",
+    "subsequent_listing",
+)
+
+
+def _empty_administrative(keys: tuple[str, ...]) -> dict:
+    return {key: None for key in keys}
+
+
+def _antigravity_result(
     *,
     ok: bool,
     status: str,
@@ -4399,8 +4416,11 @@ def _sync_agy_result(
     release: dict | None = None,
     administrative: dict | None = None,
     error: str | None = None,
+    recheck: dict | None = None,
+    administrative_keys: tuple[str, ...],
+    include_recheck: bool = False,
 ) -> dict:
-    """Build the structured result shared by explicit and lifecycle sync calls."""
+    """Build the shared Antigravity result shape with operation-specific fields."""
     result = {
         "ok": ok,
         "status": status,
@@ -4410,21 +4430,30 @@ def _sync_agy_result(
         "local_changed": False,
         "external_mutation_attempted": external_mutation_attempted,
         "before": before,
-        "after": after,
-        "release": release,
-        "administrative": (
-            {
-                "initial_listing": None,
-                "installation": None,
-                "subsequent_listing": None,
-            }
-            if administrative is None
-            else administrative
-        ),
     }
+    if include_recheck:
+        result["recheck"] = recheck
+    result.update(
+        {
+            "after": after,
+            "release": release,
+            "administrative": (
+                _empty_administrative(administrative_keys)
+                if administrative is None
+                else administrative
+            ),
+        }
+    )
     if error is not None:
         result["error"] = error
     return result
+
+
+def _sync_agy_result(**fields) -> dict:
+    """Build the structured result shared by explicit and lifecycle sync calls."""
+    return _antigravity_result(
+        administrative_keys=_SYNC_ADMINISTRATIVE_KEYS, **fields
+    )
 
 
 def _sync_agy_reason_from_journal(transaction: dict) -> str:
@@ -4449,11 +4478,7 @@ def sync_agy(
     skip_agy_plugin: bool = False,
 ) -> dict:
     """Synchronize the Antigravity plugin from the validated active stable release."""
-    administrative = {
-        "initial_listing": None,
-        "installation": None,
-        "subsequent_listing": None,
-    }
+    administrative = _empty_administrative(_SYNC_ADMINISTRATIVE_KEYS)
     if skip_agy_plugin:
         return _sync_agy_result(
             ok=True,
@@ -4721,48 +4746,13 @@ def _antigravity_identity_signature(observation: dict | None) -> tuple | None:
     )
 
 
-def _uninstall_agy_result(
-    *,
-    ok: bool,
-    status: str,
-    action: str,
-    reason: str | None = None,
-    active_commit: str | None = None,
-    release: dict | None = None,
-    external_mutation_attempted: bool = False,
-    before: dict | None = None,
-    recheck: dict | None = None,
-    after: dict | None = None,
-    administrative: dict | None = None,
-    error: str | None = None,
-) -> dict:
+def _uninstall_agy_result(**fields) -> dict:
     """Build the structured Antigravity result for uninstall."""
-    result = {
-        "ok": ok,
-        "status": status,
-        "action": action,
-        "reason": reason,
-        "active_commit": active_commit,
-        "local_changed": False,
-        "external_mutation_attempted": external_mutation_attempted,
-        "before": before,
-        "recheck": recheck,
-        "after": after,
-        "release": release,
-        "administrative": (
-            {
-                "initial_listing": None,
-                "recheck_listing": None,
-                "uninstallation": None,
-                "subsequent_listing": None,
-            }
-            if administrative is None
-            else administrative
-        ),
-    }
-    if error is not None:
-        result["error"] = error
-    return result
+    return _antigravity_result(
+        administrative_keys=_UNINSTALL_ADMINISTRATIVE_KEYS,
+        include_recheck=True,
+        **fields,
+    )
 
 
 def _uninstall_agy_blocked_by_local_result(
@@ -4886,10 +4876,13 @@ def _uninstall_release_context(
     return release_info, manifest, active_commit, release
 
 
-def _optional_uninstall_antigravity_absence(
-    agy_result: dict, *, agy_bin: str | None
+def _optional_antigravity_absence_for_keys(
+    agy_result: dict,
+    *,
+    agy_bin: str | None,
+    administrative_keys: tuple[str, ...],
 ) -> bool:
-    """Recognize only default-lookup absence as optional for uninstall."""
+    """Recognize default-lookup absence when later operation fields are untouched."""
     if agy_bin is not None:
         return False
     administrative = agy_result.get("administrative")
@@ -4907,9 +4900,18 @@ def _optional_uninstall_antigravity_absence(
         and before.get("status") == "unavailable"
         and isinstance(initial, dict)
         and initial.get("status") == "skipped_missing_agy"
-        and administrative.get("recheck_listing") is None
-        and administrative.get("uninstallation") is None
-        and administrative.get("subsequent_listing") is None
+        and all(administrative.get(key) is None for key in administrative_keys)
+    )
+
+
+def _optional_uninstall_antigravity_absence(
+    agy_result: dict, *, agy_bin: str | None
+) -> bool:
+    """Recognize only default-lookup absence as optional for uninstall."""
+    return _optional_antigravity_absence_for_keys(
+        agy_result,
+        agy_bin=agy_bin,
+        administrative_keys=_UNINSTALL_ADMINISTRATIVE_KEYS[1:],
     )
 
 
@@ -5313,25 +5315,10 @@ def _optional_antigravity_absence(
     agy_result: dict, *, agy_bin: str | None
 ) -> bool:
     """Recognize only default-lookup absence as nonfatal for lifecycle calls."""
-    if agy_bin is not None:
-        return False
-    administrative = agy_result.get("administrative")
-    if not isinstance(administrative, dict):
-        return False
-    initial = administrative.get("initial_listing")
-    before = agy_result.get("before")
-    return bool(
-        agy_result.get("ok") is False
-        and agy_result.get("status") == "unavailable"
-        and agy_result.get("reason") == "antigravity_unavailable"
-        and agy_result.get("action") == "none"
-        and agy_result.get("external_mutation_attempted") is False
-        and isinstance(before, dict)
-        and before.get("status") == "unavailable"
-        and isinstance(initial, dict)
-        and initial.get("status") == "skipped_missing_agy"
-        and administrative.get("installation") is None
-        and administrative.get("subsequent_listing") is None
+    return _optional_antigravity_absence_for_keys(
+        agy_result,
+        agy_bin=agy_bin,
+        administrative_keys=_SYNC_ADMINISTRATIVE_KEYS[1:],
     )
 
 
@@ -7385,12 +7372,7 @@ def uninstall_all(
     release_info, manifest, active_commit, release = (
         _uninstall_release_context(data_root)
     )
-    administrative = {
-        "initial_listing": None,
-        "recheck_listing": None,
-        "uninstallation": None,
-        "subsequent_listing": None,
-    }
+    administrative = _empty_administrative(_UNINSTALL_ADMINISTRATIVE_KEYS)
     should_observe = not skip_agy_plugin and not dry_run
     before = None
     run_agy = None
